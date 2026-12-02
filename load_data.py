@@ -6,14 +6,13 @@ import pandas as pd
 from bs4 import BeautifulSoup
 from sklearn.model_selection import train_test_split
 
-DATASET = "hf://datasets/HuggingFaceH4/stack-exchange-preferences/data/askubuntu.com/"
-FILES = [
-	"train-00000-of-00005.parquet",
-	"train-00001-of-00005.parquet",
-	"train-00002-of-00005.parquet",
-	"train-00003-of-00005.parquet",
-	"train-00004-of-00005.parquet",
-]
+DATASET = "hf://datasets/HuggingFaceH4/stack-exchange-preferences/data/"
+SOURCES = {
+	"askubuntu": ("askubuntu.com", 5),
+	"unix": ("unix.stackexchange.com", 4),
+	"superuser": ("superuser.com", 6),
+}
+UBUNTU_PATTERN = re.compile(r"ubuntu|debian|\bapt(-get)?\b|dpkg|\bmint\b|pop!?[_ ]?os|elementary ?os|zorin|\bkali\b|raspbian|raspberry pi os", re.IGNORECASE)
 
 ERROR_PATTERN = re.compile(
 	r"error|failed|failure|cannot|can't|unable to|not found|no such file|denied|segmentation fault|"
@@ -107,20 +106,31 @@ def rough_category(text):
 	return "other"
 
 
+def file_names(source, count):
+	folder, total = SOURCES[source]
+	names = []
+	for i in range(min(count, total)):
+		names.append(DATASET + folder + "/train-" + str(i).zfill(5) + "-of-" + str(total).zfill(5) + ".parquet")
+	return names
+
+
 def read_files(files):
 	tables = []
 	for name in files:
-		table = pd.read_parquet(DATASET + name, columns=["qid", "question", "answers", "metadata"])
+		table = pd.read_parquet(name, columns=["qid", "question", "answers", "metadata"])
 		tables.append(table)
 	return pd.concat(tables)
 
 
-def load(files):
-	raw = read_files(files)
-	print(len(raw), "questions loaded")
+def load(source, count):
+	raw = read_files(file_names(source, count))
+	print(len(raw), "questions loaded from", source)
 
 	rows = []
 	for q in raw.itertuples():
+		if source != "askubuntu" and not UBUNTU_PATTERN.search(q.question or ""):
+			continue
+
 		code = code_text(q.question)
 		if not ERROR_PATTERN.search(code):
 			continue
@@ -147,6 +157,7 @@ def load(files):
 			"accepted": answer["selected"],
 			"category": rough_category(error),
 			"url": url,
+			"source": source,
 		}
 		rows.append(row)
 
@@ -158,8 +169,13 @@ def main():
 	if len(sys.argv) > 1:
 		file_count = int(sys.argv[1])
 
-	posts = load(FILES[:file_count])
+	parts = [load("askubuntu", file_count)]
+	if len(sys.argv) > 2 and sys.argv[2] == "extra":
+		parts.append(load("unix", file_count))
+		parts.append(load("superuser", file_count))
+	posts = pd.concat(parts, ignore_index=True)
 	print(len(posts), "questions with error messages and a useful answer")
+	print(posts["source"].value_counts())
 
 	errors = posts.drop_duplicates(subset="error")
 	print(len(errors), "different error messages")

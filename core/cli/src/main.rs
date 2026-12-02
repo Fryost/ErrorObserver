@@ -125,11 +125,11 @@ fn main() {
 
     println!();
     if matches.is_empty() {
-        println!("No similar problems found on Ask Ubuntu.");
+        println!("No similar problems found in the data.");
     } else if !strong {
-        println!("Found {} similar Ask Ubuntu posts, but they don't agree on a fix.", matches.len());
+        println!("Found {} similar posts, but they don't agree on a fix.", matches.len());
     } else {
-        println!("Suggested fixes, based on {} similar Ask Ubuntu posts:", matches.len());
+        println!("Suggested fixes, based on {} similar posts:", matches.len());
         let mut shown = 0;
         for suggestion in &suggestions {
             if shown >= SHOWN_SUGGESTIONS {
