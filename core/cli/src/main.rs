@@ -3,18 +3,20 @@ use consensus::Candidate;
 use fixes::Rules;
 use retriever::Retriever;
 use safety::{Level, SafetyChecker, Verdict};
-use translator::{NotYetAvailable, Translator};
+use translator::RetrievalTranslator;
 
 const CANDIDATES: usize = 30;
 const MINIMUM_SIMILARITY: f64 = 0.35;
 const SHOWN_SUGGESTIONS: usize = 5;
 const MINIMUM_POSTS: usize = 2;
 const MINIMUM_SHARE: f64 = 0.1;
+const BASH_SUGGESTIONS: usize = 3;
+const BASH_MINIMUM_SIMILARITY: f64 = 0.2;
 
 fn describe(verdict: &Verdict) -> String {
     match verdict.level {
         Level::Safe => "safe".to_string(),
-        Level::Warn => format!("careful: {}", verdict.reason),
+        Level::Warn => format!("caution: {}", verdict.reason),
         Level::Block => format!("blocked: {}", verdict.reason),
     }
 }
@@ -22,7 +24,7 @@ fn describe(verdict: &Verdict) -> String {
 fn print_general_fixes(rules: &Rules, safety: &SafetyChecker, category: &str) {
     let fixes = rules.for_category(category);
     if fixes.is_empty() {
-        println!("  No general fixes for {} yet.", category);
+        println!("  No general fixes for {}.", category);
         return;
     }
     for fix in fixes {
@@ -35,43 +37,99 @@ fn print_general_fixes(rules: &Rules, safety: &SafetyChecker, category: &str) {
     }
 }
 
+fn load_translator(root: &str) -> RetrievalTranslator {
+    match RetrievalTranslator::load(&format!("{}/output/nl2bash.csv", root)) {
+        Ok(translator) => translator,
+        Err(error) => {
+            println!("Error: English-to-Bash data unavailable ({}). Run prepare_nl2bash.py.", error);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_bash(root: &str, request: &str) {
+    let translator = load_translator(root);
+    let safety = SafetyChecker::new();
+    let results = translator.suggest(request, BASH_SUGGESTIONS, BASH_MINIMUM_SIMILARITY);
+    if results.is_empty() {
+        println!("No matching request found.");
+        return;
+    }
+    println!("Candidate commands:");
+    for result in &results {
+        let verdict = safety.check(&result.command);
+        println!();
+        if verdict.level == Level::Block {
+            println!("  Hidden ({})", describe(&verdict));
+        } else {
+            println!("  $ {}   [{}]", result.command, describe(&verdict));
+        }
+        let mut note = format!("Match: \"{}\" ({}%)", result.matched_request, (result.similarity * 100.0).round());
+        if result.has_placeholder {
+            note.push_str("; replace <...>");
+        } else if result.adapted {
+            note.push_str("; adapted");
+        }
+        println!("      {}", note);
+    }
+}
+
+fn run_bash_evaluation(root: &str) {
+    let translator = load_translator(root);
+    let evaluation = translator.evaluate();
+    let percent = |count: usize| (count as f64 * 1000.0 / evaluation.total as f64).round() / 10.0;
+    println!("English-to-Bash evaluation ({} held-out requests):", evaluation.total);
+    println!("  Exact match, rank 1:   {}%", percent(evaluation.exact_first));
+    println!("  Exact match, top 3:    {}%", percent(evaluation.exact_top_three));
+    println!("  Same programs, rank 1: {}%", percent(evaluation.same_programs_first));
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
+    let root = format!("{}/../..", env!("CARGO_MANIFEST_DIR"));
+    if args.len() >= 2 && args[1] == "--bash-evaluate" {
+        run_bash_evaluation(&root);
+        return;
+    }
+    if args.len() >= 3 && args[1] == "--bash" {
+        run_bash(&root, &args[2..].join(" "));
+        return;
+    }
+    if args.len() < 2 || args[1].starts_with("--") {
         println!("Usage: errorobserver \"<error message>\"");
+        println!("       errorobserver --bash \"<request>\"");
+        println!("       errorobserver --bash-evaluate");
         std::process::exit(2);
     }
     let input = args[1..].join(" ");
 
-    let root = format!("{}/../..", env!("CARGO_MANIFEST_DIR"));
     let classifier = match Classifier::load(&format!("{}/models/classifier.json", root)) {
         Ok(classifier) => classifier,
         Err(error) => {
-            println!("Could not load the model ({}). Run train_classifier.py first.", error);
+            println!("Error: model unavailable ({}). Run train_classifier.py.", error);
             std::process::exit(1);
         }
     };
     let retriever = match Retriever::load(&format!("{}/output/errors.csv", root), &classifier) {
         Ok(retriever) => Some(retriever),
         Err(error) => {
-            println!("Similar-post search is off ({}).", error);
+            println!("Warning: post search disabled ({}).", error);
             None
         }
     };
     let rules = Rules::load_builtin();
     let safety = SafetyChecker::new();
-    let translator = NotYetAvailable;
 
     let prediction = classifier.predict(&input);
     let percent = (prediction.confidence * 100.0).round();
-    println!("Category: {} ({}% sure)", prediction.category, percent);
+    println!("Category: {} ({}% confidence)", prediction.category, percent);
     if prediction.confidence < 0.5 {
-        println!("Not very sure, this may not be a known kind of error.");
+        println!("Warning: low confidence; the error may be outside the known categories.");
     }
 
     let unknown = classifier.unknown_words(&input);
     if !unknown.is_empty() {
-        println!("Never seen in the data: {} (matching uses the rest of your message)", unknown.join(", "));
+        println!("Unknown terms (ignored): {}", unknown.join(", "));
     }
 
     let mut matches = Vec::new();
@@ -125,11 +183,11 @@ fn main() {
 
     println!();
     if matches.is_empty() {
-        println!("No similar problems found in the data.");
+        println!("No similar posts found.");
     } else if !strong {
-        println!("Found {} similar posts, but they don't agree on a fix.", matches.len());
+        println!("No consensus among {} similar posts.", matches.len());
     } else {
-        println!("Suggested fixes, based on {} similar posts:", matches.len());
+        println!("Suggested fixes ({} similar posts):", matches.len());
         let mut shown = 0;
         for suggestion in &suggestions {
             if shown >= SHOWN_SUGGESTIONS {
@@ -139,45 +197,32 @@ fn main() {
             println!();
             println!("  $ {}   [{}]", suggestion.command, describe(&verdict));
 
-            let mut note = format!("suggested in {} post", suggestion.posts.len());
-            if suggestion.posts.len() != 1 {
-                note.push('s');
-            }
+            let mut note = format!("Posts: {}", suggestion.posts.len());
             if suggestion.has_placeholder {
-                note.push_str(", fill in the <...> part yourself");
+                note.push_str("; replace <...>");
             } else if suggestion.adapted {
-                note.push_str(", adapted to your error");
+                note.push_str("; adapted");
             }
-            println!("      {}, e.g. {}", note, suggestion.posts[0]);
+            println!("      {}; source: {}", note, suggestion.posts[0]);
             shown += 1;
         }
     }
     if hidden > 0 {
         println!();
-        println!("  {} dangerous command(s) from these posts were hidden.", hidden);
+        println!("  Dangerous commands hidden: {}", hidden);
     }
 
     if !strong {
         println!();
         if prediction.confidence < 0.5 && matches.is_empty() {
-            println!("This doesn't look like an error ErrorObserver knows. Try pasting the exact error message.");
+            println!("Unrecognised error. Provide the exact error message.");
         } else {
-            println!("General fixes for {}:", prediction.category);
+            println!("General fixes ({}):", prediction.category);
             print_general_fixes(&rules, &safety, &prediction.category);
         }
         if let Some(url) = &safest_post {
             println!();
-            println!("The most similar post may still help: {}", url);
-        }
-    }
-
-    if let Some(command) = translator.translate(&input) {
-        let verdict = safety.check(&command);
-        println!();
-        if verdict.level == Level::Block {
-            println!("Suggested command hidden ({})", describe(&verdict));
-        } else {
-            println!("Suggested command: {}   [{}]", command, describe(&verdict));
+            println!("Closest post: {}", url);
         }
     }
 }

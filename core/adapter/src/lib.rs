@@ -101,7 +101,7 @@ pub fn compare(their_error: &str, your_error: &str) -> Differences {
 }
 
 fn is_separator(c: char) -> bool {
-    c.is_whitespace() || c == '\'' || c == '"' || c == '=' || c == ':' || c == ',' || c == ';' || c == '(' || c == ')'
+    c.is_whitespace() || c == '\'' || c == '"' || c == '=' || c == ':' || c == ',' || c == ';' || c == '(' || c == ')' || c == '*'
 }
 
 fn replace_word(text: &str, old: &str, new: &str) -> String {
