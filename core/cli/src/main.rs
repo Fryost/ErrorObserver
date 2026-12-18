@@ -47,23 +47,80 @@ fn load_translator(root: &str) -> RetrievalTranslator {
     }
 }
 
+fn python_program(root: &str) -> String {
+    for candidate in [".venv/Scripts/python.exe", ".venv/bin/python"] {
+        let path = format!("{}/{}", root, candidate);
+        if std::path::Path::new(&path).exists() {
+            return path;
+        }
+    }
+    "python".to_string()
+}
+
+fn model_commands(root: &str, request: &str) -> Result<Vec<String>, String> {
+    if !std::path::Path::new(&format!("{}/models/bash_model", root)).exists() {
+        return Err("no trained model; run train_bash_model.py train".to_string());
+    }
+    let output = std::process::Command::new(python_program(root))
+        .arg(format!("{}/train_bash_model.py", root))
+        .arg("predict")
+        .arg("--json")
+        .arg(request)
+        .current_dir(root)
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => return Err(format!("cannot start Python: {}", error)),
+    };
+    if !output.status.success() {
+        return Err("model run failed".to_string());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines().rev() {
+        if line.trim_start().starts_with('[') {
+            return match serde_json::from_str::<Vec<String>>(line) {
+                Ok(commands) => Ok(commands),
+                Err(error) => Err(format!("unreadable model output: {}", error)),
+            };
+        }
+    }
+    Err("no model output".to_string())
+}
+
+fn print_checked(safety: &SafetyChecker, command: &str) {
+    let verdict = safety.check(command);
+    if verdict.level == Level::Block {
+        println!("  Hidden ({})", describe(&verdict));
+    } else {
+        println!("  $ {}   [{}]", command, describe(&verdict));
+    }
+}
+
 fn run_bash(root: &str, request: &str) {
     let translator = load_translator(root);
     let safety = SafetyChecker::new();
+
+    match model_commands(root, request) {
+        Ok(commands) => {
+            println!("Model commands (CodeT5):");
+            println!();
+            for command in &commands {
+                print_checked(&safety, command);
+            }
+        }
+        Err(error) => println!("Model unavailable ({}).", error),
+    }
+
     let results = translator.suggest(request, BASH_SUGGESTIONS, BASH_MINIMUM_SIMILARITY);
+    println!();
     if results.is_empty() {
         println!("No matching request found.");
         return;
     }
-    println!("Candidate commands:");
+    println!("Commands from similar requests:");
     for result in &results {
-        let verdict = safety.check(&result.command);
         println!();
-        if verdict.level == Level::Block {
-            println!("  Hidden ({})", describe(&verdict));
-        } else {
-            println!("  $ {}   [{}]", result.command, describe(&verdict));
-        }
+        print_checked(&safety, &result.command);
         let mut note = format!("Match: \"{}\" ({}%)", result.matched_request, (result.similarity * 100.0).round());
         if result.has_placeholder {
             note.push_str("; replace <...>");

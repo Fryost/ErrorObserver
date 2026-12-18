@@ -65,6 +65,7 @@ dependencies = [
  "fixes",
  "retriever",
  "safety",
+ "serde_json",
  "translator",
 ]
 
