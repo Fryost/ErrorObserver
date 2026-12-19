@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 import random
 import zlib
@@ -175,7 +176,11 @@ def evaluate(arguments):
 
 def predict(arguments):
 	model, tokenizer, target = load_trained()
-	for command in generate(model, tokenizer, [arguments.request], target, 4, 3)[0]:
+	commands = generate(model, tokenizer, [arguments.request], target, 4, 3)[0]
+	if arguments.json:
+		print(json.dumps(commands))
+		return
+	for command in commands:
 		print("$", command)
 
 
@@ -195,6 +200,7 @@ def main():
 
 	predicting = actions.add_parser("predict")
 	predicting.add_argument("request")
+	predicting.add_argument("--json", action="store_true")
 
 	arguments = parser.parse_args()
 	if arguments.action == "train":
