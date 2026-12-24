@@ -51,9 +51,13 @@ def load_nl2bash():
 
 
 def load_extra(test):
-	from datasets import load_dataset
+	from huggingface_hub import hf_hub_download, list_repo_files
 
-	table = load_dataset(EXTRA, "train", split="train").to_pandas()
+	names = [name for name in list_repo_files(EXTRA, repo_type="dataset") if "train" in name.lower() and name.endswith((".csv", ".parquet"))]
+	if len(names) == 0:
+		raise SystemExit("Error: no training file found in " + EXTRA)
+	path = hf_hub_download(EXTRA, names[0], repo_type="dataset")
+	table = pd.read_parquet(path) if path.endswith(".parquet") else pd.read_csv(path)
 	print("Downloaded NL2SH-ALFA:", len(table), "pairs")
 
 	test_requests = set(test["request"].map(same_request))
@@ -79,6 +83,16 @@ def load_extra(test):
 	return pd.DataFrame(rows)
 
 
+def clean_training(pairs):
+	from bash_check import problem
+
+	is_bad = pairs.apply(lambda row: row["split"] == "train" and problem(row["command"]) is not None, axis=1)
+	removed = pairs[is_bad]
+	for source, count in removed["source"].value_counts().items():
+		print("Removed (invalid or non-Ubuntu command, " + source + "):", count)
+	return pairs[~is_bad]
+
+
 def main():
 	pairs = load_nl2bash()
 	if len(sys.argv) > 1 and sys.argv[1] == "extra":
@@ -86,6 +100,7 @@ def main():
 		pairs = pd.concat([pairs, load_extra(test)], ignore_index=True)
 
 	pairs = pairs.drop_duplicates(subset=["request", "command"])
+	pairs = clean_training(pairs)
 	OUTPUT.mkdir(exist_ok=True)
 	pairs.to_csv(OUTPUT / "nl2bash.csv", index=False)
 	counts = pairs["split"].value_counts()

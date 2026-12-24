@@ -9,14 +9,18 @@ import pandas as pd
 import torch
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer, get_linear_schedule_with_warmup
 
+from bash_check import problem
+
 ROOT = Path(__file__).parent
 DATA = ROOT / "output" / "nl2bash.csv"
 SAVED = ROOT / "models" / "bash_model"
 PREDICTIONS = ROOT / "output" / "bash_predictions.csv"
+ALFA = "westenfelder/NL2SH-ALFA"
 PREFIX = "Bash: "
 MAX_REQUEST = 96
 MAX_COMMAND = 128
 VALIDATION_SHARE = 5
+CANDIDATES = 10
 
 
 def device():
@@ -134,49 +138,113 @@ def generate(model, tokenizer, requests, target, beams, count):
 	return [texts[i * count:(i + 1) * count] for i in range(len(requests))]
 
 
-def load_trained():
+def valid_first(candidates):
+	valid = [command for command in candidates if problem(command) is None]
+	rejected = len(candidates) - len(valid)
+	return valid + [command for command in candidates if command not in valid], len(valid), rejected
+
+
+def load_trained(folder=SAVED):
 	target = device()
-	tokenizer = AutoTokenizer.from_pretrained(SAVED)
-	model = AutoModelForSeq2SeqLM.from_pretrained(SAVED).to(target)
+	tokenizer = AutoTokenizer.from_pretrained(folder)
+	model = AutoModelForSeq2SeqLM.from_pretrained(folder).to(target)
 	model.eval()
 	return model, tokenizer, target
 
 
+def same_request(text):
+	return " ".join(str(text).lower().split()).rstrip(".")
+
+
+def load_alfa_test():
+	from huggingface_hub import hf_hub_download, list_repo_files
+
+	names = [name for name in list_repo_files(ALFA, repo_type="dataset") if "test" in name.lower() and name.endswith((".csv", ".parquet"))]
+	if len(names) == 0:
+		raise SystemExit("Error: no test file found in " + ALFA)
+	path = hf_hub_download(ALFA, names[0], repo_type="dataset")
+	print("Test file:", names[0])
+	if path.endswith(".parquet"):
+		table = pd.read_parquet(path)
+	else:
+		table = pd.read_csv(path)
+	training, validation, _ = load_splits()
+	seen = pd.concat([training, validation])
+	seen_requests = set(seen["request"].map(same_request))
+	seen_commands = set(seen["command"].map(normalize))
+
+	rows = []
+	overlap = 0
+	known_answers = 0
+	for request, first, second in zip(table["nl"], table["bash"], table["bash2"]):
+		answers = [normalize(first), normalize(second)]
+		if same_request(request) in seen_requests:
+			overlap += 1
+			continue
+		if answers[0] in seen_commands or answers[1] in seen_commands:
+			known_answers += 1
+		rows.append({"request": str(request), "answers": answers})
+	print("NL2SH-ALFA test:", len(table), "pairs,", overlap, "removed (same request in the training data)")
+	print("Kept with an answer that also appears in the training data:", known_answers)
+	return pd.DataFrame(rows)
+
+
 def evaluate(arguments):
-	model, tokenizer, target = load_trained()
-	_, _, test = load_splits()
-	requests = list(test["request"])
-	expected = list(test["command"])
+	model, tokenizer, target = load_trained(Path(arguments.model_dir))
+	if arguments.test == "alfa":
+		test = load_alfa_test()
+		requests = list(test["request"])
+		expected = list(test["answers"])
+		output = ROOT / "output" / "bash_predictions_alfa.csv"
+	else:
+		_, _, test = load_splits()
+		requests = list(test["request"])
+		expected = [[normalize(command)] for command in test["command"]]
+		output = PREDICTIONS
 
 	rows = []
 	exact_first = 0
 	exact_top_three = 0
 	same_programs = 0
+	rejected_first = 0
 	for start in range(0, len(requests), arguments.batch_size):
-		found = generate(model, tokenizer, requests[start:start + arguments.batch_size], target, 4, 3)
+		if arguments.no_filter:
+			found = generate(model, tokenizer, requests[start:start + arguments.batch_size], target, 4, 3)
+		else:
+			found = generate(model, tokenizer, requests[start:start + arguments.batch_size], target, CANDIDATES, CANDIDATES)
 		for k in range(len(found)):
-			wanted = expected[start + k]
-			candidates = [normalize(command) for command in found[k]]
-			if candidates[0] == normalize(wanted):
+			answers = expected[start + k]
+			candidates = found[k]
+			if not arguments.no_filter:
+				ordered, valid_count, _ = valid_first(candidates)
+				if problem(candidates[0]) is not None and valid_count > 0:
+					rejected_first += 1
+				candidates = ordered[:3]
+			candidates = [normalize(command) for command in candidates]
+			if candidates[0] in answers:
 				exact_first += 1
-			if normalize(wanted) in candidates:
+			if any(candidate in answers for candidate in candidates):
 				exact_top_three += 1
-			if programs_of(candidates[0]) == programs_of(wanted):
+			if any(programs_of(candidates[0]) == programs_of(answer) for answer in answers):
 				same_programs += 1
-			rows.append({"request": requests[start + k], "expected": wanted, "predicted": candidates[0]})
+			rows.append({"request": requests[start + k], "expected": " || ".join(answers), "predicted": candidates[0]})
 
 	total = len(requests)
-	print("English-to-Bash evaluation (" + str(total) + " held-out requests):")
+	print("English-to-Bash evaluation (" + str(total) + " held-out requests, model " + arguments.model_dir + "):")
 	print("  Exact match, rank 1:  ", str(round(exact_first * 100 / total, 1)) + "%")
 	print("  Exact match, top 3:   ", str(round(exact_top_three * 100 / total, 1)) + "%")
 	print("  Same programs, rank 1:", str(round(same_programs * 100 / total, 1)) + "%")
-	pd.DataFrame(rows).to_csv(PREDICTIONS, index=False)
-	print("Saved:", PREDICTIONS)
+	if not arguments.no_filter:
+		print("  Invalid first choice replaced:", rejected_first)
+	pd.DataFrame(rows).to_csv(output, index=False)
+	print("Saved:", output)
 
 
 def predict(arguments):
 	model, tokenizer, target = load_trained()
-	commands = generate(model, tokenizer, [arguments.request], target, 4, 3)[0]
+	candidates = generate(model, tokenizer, [arguments.request], target, CANDIDATES, CANDIDATES)[0]
+	_, valid_count, _ = valid_first(candidates)
+	commands = valid_first(candidates)[0][:min(3, valid_count)]
 	if arguments.json:
 		print(json.dumps(commands))
 		return
@@ -196,7 +264,10 @@ def main():
 	training.add_argument("--patience", type=int, default=2)
 
 	evaluating = actions.add_parser("evaluate")
-	evaluating.add_argument("--batch-size", type=int, default=32)
+	evaluating.add_argument("--batch-size", type=int, default=8)
+	evaluating.add_argument("--no-filter", action="store_true")
+	evaluating.add_argument("--test", choices=["nl2bash", "alfa"], default="nl2bash")
+	evaluating.add_argument("--model-dir", default=str(SAVED))
 
 	predicting = actions.add_parser("predict")
 	predicting.add_argument("request")
