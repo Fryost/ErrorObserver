@@ -4,6 +4,7 @@ use fixes::Rules;
 use retriever::Retriever;
 use safety::{Level, SafetyChecker, Verdict};
 use translator::RetrievalTranslator;
+use knowledge::Knowledge;
 
 const CANDIDATES: usize = 30;
 const MINIMUM_SIMILARITY: f64 = 0.35;
@@ -152,10 +153,30 @@ fn main() {
         run_bash(&root, &args[2..].join(" "));
         return;
     }
+    let mut args = args;
+    let mut excluded_post: Option<String> = None;
+    let mut as_json = false;
+    let mut show_all = false;
+    loop {
+        if args.len() >= 4 && args[1] == "--exclude-post" {
+            excluded_post = Some(args[2].clone());
+            args.drain(1..3);
+        } else if args.len() >= 3 && args[1] == "--all" {
+            show_all = true;
+            args.remove(1);
+        } else if args.len() >= 3 && args[1] == "--json" {
+            as_json = true;
+            args.remove(1);
+        } else {
+            break;
+        }
+    }
     if args.len() < 2 || args[1].starts_with("--") {
         println!("Usage: errorobserver \"<error message>\"");
         println!("       errorobserver --bash \"<request>\"");
         println!("       errorobserver --bash-evaluate");
+        println!("       errorobserver --all \"<error message>\"");
+        println!("       errorobserver --exclude-post <url> \"<error message>\"");
         std::process::exit(2);
     }
     let input = args[1..].join(" ");
@@ -174,6 +195,14 @@ fn main() {
             None
         }
     };
+    let knowledge = match Knowledge::load(&format!("{}/data", root)) {
+        Ok(knowledge) => Some(knowledge),
+        Err(error) => {
+            println!("Warning: knowledge base unavailable ({}).", error);
+            None
+        }
+    };
+    let diagnosis = knowledge.as_ref().and_then(|k| k.diagnose(&input));
     let rules = Rules::load_builtin();
     let safety = SafetyChecker::new();
 
@@ -191,7 +220,11 @@ fn main() {
 
     let mut matches = Vec::new();
     if let Some(retriever) = &retriever {
-        matches = retriever.search(&classifier, &input, CANDIDATES, MINIMUM_SIMILARITY);
+        matches = retriever.search(&classifier, &input, CANDIDATES + 10, MINIMUM_SIMILARITY);
+        if let Some(url) = &excluded_post {
+            matches.retain(|found| &found.url != url);
+        }
+        matches.truncate(CANDIDATES);
     }
 
     let mut candidates = Vec::new();
@@ -238,7 +271,77 @@ fn main() {
     }
     let strong = !suggestions.is_empty();
 
+    if as_json {
+        let mut all = Vec::new();
+        for suggestion in consensus::rank(&candidates) {
+            all.push(serde_json::json!({
+                "command": suggestion.command,
+                "weight": suggestion.weight,
+                "posts": suggestion.posts.len(),
+                "adapted": suggestion.adapted,
+                "has_placeholder": suggestion.has_placeholder,
+                "level": format!("{:?}", safety.check(&suggestion.command).level),
+            }));
+        }
+        let mut found = Vec::new();
+        for m in &matches {
+            found.push(serde_json::json!({"similarity": m.similarity, "url": m.url, "answer_score": m.answer_score, "commands": m.commands.len()}));
+        }
+        let rule = diagnosis.as_ref().map(|d| serde_json::json!({"rule": d.rule, "explanation": d.explanation, "commands": d.commands, "confident": d.confident}));
+        let report = serde_json::json!({
+            "rule": rule,
+            "category": prediction.category,
+            "confidence": prediction.confidence,
+            "matches": found,
+            "suggestions": all,
+            "needed": needed,
+        });
+        println!("{}", report);
+        return;
+    }
+
     println!();
+    match &diagnosis {
+        Some(found) if found.confident => {
+            println!("Diagnosis: {}", found.explanation);
+            println!();
+            println!("Fix:");
+            for command in &found.commands {
+                print_checked(&safety, command);
+            }
+        }
+        Some(found) => {
+            println!("No confident fix.");
+            println!("Note: {}", found.explanation);
+            println!();
+            println!("Checks:");
+            for command in &found.commands {
+                print_checked(&safety, command);
+            }
+        }
+        None => println!("No confident fix."),
+    }
+    if !show_all {
+        let mut listed = 0;
+        for found in &matches {
+            if listed == 0 {
+                println!();
+                println!("Similar posts:");
+            }
+            if listed >= 3 {
+                break;
+            }
+            println!("  {} ({}% similar)", found.url, (found.similarity * 100.0).round());
+            listed += 1;
+        }
+        if diagnosis.is_none() && matches.is_empty() {
+            println!("Provide the exact error message.");
+        }
+        return;
+    }
+
+    println!();
+    println!("Unverified suggestions from similar posts:");
     if matches.is_empty() {
         println!("No similar posts found.");
     } else if !strong {

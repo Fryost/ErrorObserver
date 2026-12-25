@@ -11,4 +11,5 @@ consensus = { path = "../consensus" }
 fixes = { path = "../fixes" }
 safety = { path = "../safety" }
 translator = { path = "../translator" }
+knowledge = { path = "../knowledge" }
 serde_json.workspace = true
