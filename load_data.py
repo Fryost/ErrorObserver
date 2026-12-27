@@ -6,6 +6,8 @@ import pandas as pd
 from bs4 import BeautifulSoup
 from sklearn.model_selection import train_test_split
 
+import bash_check
+
 DATASET = "hf://datasets/HuggingFaceH4/stack-exchange-preferences/data/"
 SOURCES = {
 	"askubuntu": ("askubuntu.com", 5),
@@ -30,6 +32,28 @@ CATEGORIES = {
 	"display": r"xorg|nvidia|display|screen|wayland|gdm|lightdm",
 	"crash": r"segmentation fault|core dumped|crash|traceback|exception",
 }
+
+NOT_ERRORS = re.compile(
+	r"errors\s*=\s*[\w-]+|\berrors?\s*:\s*0\b|\b0\s+errors?\b|\bno\s+errors?\b|without\s+errors?|NOERROR|"
+	r"\w*_error_rate\w*|read_error\w*|error[-_ ]?correct\w*|local-error:\[null\]|"
+	r"\berror_?log\w*|\berrorlog\w*|\bstderr\b|2>\s*/dev/null|2>&1|\bfailed\s*[:=]\s*0\b|\b0\s+failed\b|WHEN_FAILED|"
+	r"--ignore-errors|on-error|errexit|set -e\b|\|\|\s*true|onerror|error_reporting|display_errors|log_errors",
+	re.IGNORECASE,
+)
+STRONG = re.compile(
+	r"\berror\b|\berrors\b|failed|failure|cannot|can't|unable to|not found|no such file|denied|segmentation fault|"
+	r"unmet dependencies|broken packages|\bE: |fatal|exception|traceback|refused|timed out|no space left|not permitted|"
+	r"no installation candidate|could not|couldn't|invalid|unrecognized|unknown (option|command)|missing",
+	re.IGNORECASE,
+)
+
+
+def clean_error(text):
+	text = NOT_ERRORS.sub(" ", str(text))
+	text = " ".join(text.split())
+	if not STRONG.search(text):
+		return ""
+	return text
 
 
 def html_to_text(html):
@@ -72,6 +96,8 @@ def answer_commands(html):
 			if len(line.split()) < 2:
 				continue
 			if not COMMAND_PATTERN.match(line):
+				continue
+			if bash_check.problem(line) is not None:
 				continue
 			if line not in commands:
 				commands.append(line)
@@ -139,7 +165,7 @@ def load(source, count):
 		if answer is None or answer["pm_score"] < 1:
 			continue
 
-		error = error_lines(code)
+		error = clean_error(error_lines(code))
 		if error == "":
 			continue
 
@@ -186,6 +212,9 @@ def main():
 	output = Path(__file__).parent / "output"
 	output.mkdir(exist_ok=True)
 	posts.to_csv(output / "errors.csv", index=False)
+	raw = output / "errors_raw.csv"
+	if raw.exists():
+		raw.unlink()
 	train.to_csv(output / "train.csv", index=False)
 	test.to_csv(output / "test.csv", index=False)
 

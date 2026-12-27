@@ -1,0 +1,5 @@
+torch
+transformers>=4.40,<5
+huggingface-hub<1.0
+pandas
+bashlex

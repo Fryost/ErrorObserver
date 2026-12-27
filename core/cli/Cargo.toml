@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+knowledge = { path = "../knowledge" }
+system = { path = "../system" }
 classifier = { path = "../classifier" }
 retriever = { path = "../retriever" }
 adapter = { path = "../adapter" }
@@ -11,5 +13,5 @@ consensus = { path = "../consensus" }
 fixes = { path = "../fixes" }
 safety = { path = "../safety" }
 translator = { path = "../translator" }
-knowledge = { path = "../knowledge" }
 serde_json.workspace = true
+regex.workspace = true

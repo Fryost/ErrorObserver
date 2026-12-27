@@ -5,6 +5,9 @@ use retriever::Retriever;
 use safety::{Level, SafetyChecker, Verdict};
 use translator::RetrievalTranslator;
 use knowledge::Knowledge;
+use regex::Regex;
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
 
 const CANDIDATES: usize = 30;
 const MINIMUM_SIMILARITY: f64 = 0.35;
@@ -13,6 +16,167 @@ const MINIMUM_POSTS: usize = 2;
 const MINIMUM_SHARE: f64 = 0.1;
 const BASH_SUGGESTIONS: usize = 3;
 const BASH_MINIMUM_SIMILARITY: f64 = 0.2;
+const MAX_ERROR_LENGTH: usize = 500;
+const PACKAGE_RELEASE: &str = "noble";
+const ERROR_WORDS: &str = r"(?i)error|failed|failure|cannot|can't|unable to|not found|no such file|denied|segmentation fault|unmet dependencies|broken packages|E: |fatal|exception|traceback|refused|timed out|no space left";
+
+fn is_root(folder: &Path) -> bool {
+    folder.join("models").join("classifier.json").exists()
+}
+
+fn find_root() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(home) = std::env::var("ERROROBSERVER_HOME") {
+        candidates.push(PathBuf::from(home));
+    }
+    if let Ok(program) = std::env::current_exe() {
+        let mut folder = program.parent().map(|p| p.to_path_buf());
+        for _ in 0..4 {
+            match folder {
+                Some(path) => {
+                    candidates.push(path.clone());
+                    candidates.push(path.join("share").join("errorobserver"));
+                    folder = path.parent().map(|p| p.to_path_buf());
+                }
+                None => break,
+            }
+        }
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(".."));
+    candidates.push(PathBuf::from("/usr/local/share/errorobserver"));
+    candidates.push(PathBuf::from("/usr/share/errorobserver"));
+    for candidate in candidates {
+        if is_root(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn read_input(words: &[String]) -> String {
+    let piped = words.is_empty() || (words.len() == 1 && words[0] == "-");
+    if piped && !std::io::stdin().is_terminal() {
+        let mut text = String::new();
+        if std::io::stdin().read_to_string(&mut text).is_ok() {
+            return text;
+        }
+    }
+    if piped {
+        return String::new();
+    }
+    words.join(" ")
+}
+
+fn error_lines(text: &str) -> String {
+    let pattern = Regex::new(ERROR_WORDS).unwrap();
+    let mut kept: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if pattern.is_match(line) && !kept.contains(&line) {
+            kept.push(line);
+        }
+    }
+    let joined = if kept.is_empty() { text.split_whitespace().collect::<Vec<_>>().join(" ") } else { kept.join(" ") };
+    let mut end = joined.len().min(MAX_ERROR_LENGTH);
+    while !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    joined[..end].to_string()
+}
+
+struct System {
+    id: String,
+    family: String,
+    codename: String,
+    name: String,
+}
+
+impl System {
+    fn is_ubuntu(&self) -> bool {
+        self.id == "ubuntu" || self.family.split_whitespace().any(|f| f == "ubuntu")
+    }
+
+    fn is_debian_family(&self) -> bool {
+        self.id == "debian" || self.is_ubuntu() || self.family.split_whitespace().any(|f| f == "debian")
+    }
+}
+
+fn this_system() -> Option<System> {
+    let path = std::env::var("ERROROBSERVER_OS_RELEASE").unwrap_or("/etc/os-release".to_string());
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut system = System { id: String::new(), family: String::new(), codename: String::new(), name: String::new() };
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            let value = value.trim_matches('"').to_string();
+            match key {
+                "ID" => system.id = value,
+                "ID_LIKE" => system.family = value,
+                "UBUNTU_CODENAME" => system.codename = value,
+                "VERSION_CODENAME" if system.codename.is_empty() => system.codename = value,
+                "PRETTY_NAME" => system.name = value,
+                _ => {}
+            }
+        }
+    }
+    Some(system)
+}
+
+fn release_note(system: &Option<System>, commands: &[String]) {
+    let installs = commands.iter().any(|c| c.contains("apt install"));
+    if let Some(system) = system {
+        if installs && system.is_ubuntu() && !system.codename.is_empty() && system.codename != PACKAGE_RELEASE {
+            println!();
+            println!("Note: package names were checked against Ubuntu 24.04; this system is {}.", system.name);
+        } else if installs && !system.is_ubuntu() {
+            println!();
+            println!("Note: package names were checked against Ubuntu 24.04; on {} a few names may differ.", system.name);
+        }
+    }
+}
+
+fn fit_to_system(system: &Option<System>, diagnosis: &mut Option<knowledge::Diagnosis>) {
+    let system = match system {
+        Some(system) => system,
+        None => return,
+    };
+    if let Some(found) = diagnosis.as_mut() {
+        if !system.is_debian_family() {
+            found.confident = false;
+            found.commands.clear();
+            found.explanation = format!("{} (ErrorObserver's fixes are for Debian and Ubuntu; this system is {}.)", found.explanation, system.name);
+        } else if !system.is_ubuntu() {
+            found.commands.retain(|command| !command.starts_with("sudo add-apt-repository universe") && !command.starts_with("sudo add-apt-repository multiverse") && !command.starts_with("sudo add-apt-repository restricted"));
+        }
+    }
+}
+
+fn find_root_or_exit() -> String {
+    match find_root() {
+        Some(root) => root.to_string_lossy().to_string(),
+        None => {
+            eprintln!("Error: data folder not found (models/classifier.json). Set ERROROBSERVER_HOME to the ErrorObserver folder.");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn print_usage() {
+    println!("ErrorObserver {}", env!("CARGO_PKG_VERSION"));
+    println!();
+    println!("Usage:");
+    println!("  errorobserver \"<error message>\"        Diagnose an error message.");
+    println!("  <command> 2>&1 | errorobserver           Diagnose the output of a command.");
+    println!("  errorobserver --bash \"<request>\"        Translate an English request to Bash.");
+    println!("  errorobserver --bash                     Translate requests interactively.");
+    println!();
+    println!("Options:");
+    println!("  --all                 Also show unverified suggestions from similar posts.");
+    println!("  --json                Print the diagnosis as JSON.");
+    println!("  --no-checks           Do not inspect this system (read-only checks are on by default).");
+    println!("  --exclude-post <url>  Ignore one post (for evaluation).");
+    println!("  --bash-evaluate       Evaluate the retrieval translator.");
+    println!("  --help, --version");
+}
 
 fn describe(verdict: &Verdict) -> String {
     match verdict.level {
@@ -42,50 +206,94 @@ fn load_translator(root: &str) -> RetrievalTranslator {
     match RetrievalTranslator::load(&format!("{}/output/nl2bash.csv", root)) {
         Ok(translator) => translator,
         Err(error) => {
-            println!("Error: English-to-Bash data unavailable ({}). Run prepare_nl2bash.py.", error);
+            eprintln!("Error: English-to-Bash data unavailable ({}). Run prepare_nl2bash.py.", error);
             std::process::exit(1);
         }
     }
 }
 
 fn python_program(root: &str) -> String {
+    if let Ok(program) = std::env::var("ERROROBSERVER_PYTHON") {
+        return program;
+    }
     for candidate in [".venv/Scripts/python.exe", ".venv/bin/python"] {
         let path = format!("{}/{}", root, candidate);
-        if std::path::Path::new(&path).exists() {
+        if Path::new(&path).exists() {
             return path;
         }
     }
-    "python".to_string()
+    if cfg!(windows) { "python".to_string() } else { "python3".to_string() }
 }
 
-fn model_commands(root: &str, request: &str) -> Result<Vec<String>, String> {
-    if !std::path::Path::new(&format!("{}/models/bash_model", root)).exists() {
-        return Err("no trained model; run train_bash_model.py train".to_string());
+struct BashModel {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    output: std::io::BufReader<std::process::ChildStdout>,
+}
+
+struct Translation {
+    commands: Vec<String>,
+    level: String,
+}
+
+impl BashModel {
+    fn start(root: &str) -> Result<BashModel, String> {
+        if !Path::new(&format!("{}/models/bash_model", root)).exists() {
+            return Err("no trained model in models/bash_model".to_string());
+        }
+        let mut child = std::process::Command::new(python_program(root))
+            .arg(format!("{}/train_bash_model.py", root))
+            .arg("serve")
+            .current_dir(root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| format!("cannot start Python: {}", error))?;
+        let input = child.stdin.take().ok_or("no input pipe")?;
+        let output = std::io::BufReader::new(child.stdout.take().ok_or("no output pipe")?);
+        let mut model = BashModel { child, input, output };
+        let ready = model.read_json()?;
+        if ready.get("ready").is_none() {
+            return Err("model did not start".to_string());
+        }
+        Ok(model)
     }
-    let output = std::process::Command::new(python_program(root))
-        .arg(format!("{}/train_bash_model.py", root))
-        .arg("predict")
-        .arg("--json")
-        .arg(request)
-        .current_dir(root)
-        .output();
-    let output = match output {
-        Ok(output) => output,
-        Err(error) => return Err(format!("cannot start Python: {}", error)),
-    };
-    if !output.status.success() {
-        return Err("model run failed".to_string());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines().rev() {
-        if line.trim_start().starts_with('[') {
-            return match serde_json::from_str::<Vec<String>>(line) {
-                Ok(commands) => Ok(commands),
-                Err(error) => Err(format!("unreadable model output: {}", error)),
-            };
+
+    fn read_json(&mut self) -> Result<serde_json::Value, String> {
+        use std::io::BufRead;
+        loop {
+            let mut line = String::new();
+            let read = self.output.read_line(&mut line).map_err(|error| error.to_string())?;
+            if read == 0 {
+                return Err("model stopped (check that the Python packages are installed)".to_string());
+            }
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                return Ok(value);
+            }
         }
     }
-    Err("no model output".to_string())
+
+    fn translate(&mut self, request: &str) -> Result<Translation, String> {
+        use std::io::Write;
+        let line = request.replace(['\n', '\r'], " ");
+        writeln!(self.input, "{}", line).map_err(|error| error.to_string())?;
+        self.input.flush().map_err(|error| error.to_string())?;
+        let value = self.read_json()?;
+        if let Some(error) = value.get("error") {
+            return Err(error.to_string());
+        }
+        let commands = value["commands"].as_array().map(|list| list.iter().filter_map(|c| c.as_str().map(|c| c.to_string())).collect()).unwrap_or_default();
+        let level = value["level"].as_str().unwrap_or("none").to_string();
+        Ok(Translation { commands, level })
+    }
+}
+
+impl Drop for BashModel {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn print_checked(safety: &SafetyChecker, command: &str) {
@@ -97,38 +305,100 @@ fn print_checked(safety: &SafetyChecker, command: &str) {
     }
 }
 
+fn print_examples(translator: &RetrievalTranslator, safety: &SafetyChecker, request: &str) {
+    let results = translator.suggest(request, BASH_SUGGESTIONS, BASH_MINIMUM_SIMILARITY);
+    if results.is_empty() {
+        println!("No similar example found.");
+        return;
+    }
+    println!("Similar examples from the training data:");
+    for result in &results {
+        println!();
+        println!("  \"{}\" ({}% similar)", result.matched_request, (result.similarity * 100.0).round());
+        print_checked(safety, &result.original);
+    }
+}
+
+fn answer_request(model: &mut Option<BashModel>, translator: &RetrievalTranslator, safety: &SafetyChecker, request: &str) {
+    let mut translation = None;
+    if let Some(running) = model.as_mut() {
+        match running.translate(request) {
+            Ok(found) => translation = Some(found),
+            Err(error) => {
+                println!("Model error ({}).", error);
+                *model = None;
+            }
+        }
+    }
+    let found = match translation {
+        Some(found) => found,
+        None => {
+            print_examples(translator, safety, request);
+            return;
+        }
+    };
+    if found.level == "none" || found.commands.is_empty() {
+        println!("No confident translation.");
+        println!();
+        print_examples(translator, safety, request);
+        return;
+    }
+    let shown: Vec<&String> = found.commands.iter().filter(|c| safety.check(c).level != Level::Block).collect();
+    if shown.is_empty() {
+        println!("Refused: the request translates to a dangerous command.");
+        return;
+    }
+    if found.level == "confident" {
+        println!("Command:");
+        print_checked(safety, shown[0]);
+        if shown.len() > 1 {
+            println!();
+            println!("Alternatives:");
+            for command in &shown[1..] {
+                print_checked(safety, command);
+            }
+        }
+        println!();
+        println!("Review each command before running it.");
+        return;
+    }
+    println!("Possible command (low confidence; check it carefully):");
+    print_checked(safety, shown[0]);
+    println!();
+    print_examples(translator, safety, request);
+}
+
 fn run_bash(root: &str, request: &str) {
     let translator = load_translator(root);
     let safety = SafetyChecker::new();
-
-    match model_commands(root, request) {
-        Ok(commands) => {
-            println!("Model commands (CodeT5):");
-            println!();
-            for command in &commands {
-                print_checked(&safety, command);
-            }
-        }
-        Err(error) => println!("Model unavailable ({}).", error),
+    let interactive = request.trim().is_empty();
+    if interactive {
+        println!("Loading the translation model...");
     }
-
-    let results = translator.suggest(request, BASH_SUGGESTIONS, BASH_MINIMUM_SIMILARITY);
-    println!();
-    if results.is_empty() {
-        println!("No matching request found.");
+    let mut model = match BashModel::start(root) {
+        Ok(model) => Some(model),
+        Err(error) => {
+            println!("Model unavailable ({}); showing similar examples only.", error);
+            println!();
+            None
+        }
+    };
+    if !interactive {
+        answer_request(&mut model, &translator, &safety, request);
         return;
     }
-    println!("Commands from similar requests:");
-    for result in &results {
-        println!();
-        print_checked(&safety, &result.command);
-        let mut note = format!("Match: \"{}\" ({}%)", result.matched_request, (result.similarity * 100.0).round());
-        if result.has_placeholder {
-            note.push_str("; replace <...>");
-        } else if result.adapted {
-            note.push_str("; adapted");
+    println!("Type a request in English. An empty line quits.");
+    loop {
+        use std::io::Write;
+        print!("> ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+            break;
         }
-        println!("      {}", note);
+        println!();
+        answer_request(&mut model, &translator, &safety, line.trim());
+        println!();
     }
 }
 
@@ -142,49 +412,69 @@ fn run_bash_evaluation(root: &str) {
     println!("  Same programs, rank 1: {}%", percent(evaluation.same_programs_first));
 }
 
+#[cfg(unix)]
+fn quit_quietly_on_closed_pipe() {
+    unsafe extern "C" {
+        fn signal(signal: i32, handler: usize) -> usize;
+    }
+    unsafe {
+        signal(13, 0);
+    }
+}
+
+#[cfg(not(unix))]
+fn quit_quietly_on_closed_pipe() {}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let root = format!("{}/../..", env!("CARGO_MANIFEST_DIR"));
-    if args.len() >= 2 && args[1] == "--bash-evaluate" {
-        run_bash_evaluation(&root);
-        return;
-    }
-    if args.len() >= 3 && args[1] == "--bash" {
-        run_bash(&root, &args[2..].join(" "));
-        return;
-    }
-    let mut args = args;
+    quit_quietly_on_closed_pipe();
     let mut excluded_post: Option<String> = None;
     let mut as_json = false;
     let mut show_all = false;
-    loop {
-        if args.len() >= 4 && args[1] == "--exclude-post" {
-            excluded_post = Some(args[2].clone());
-            args.drain(1..3);
-        } else if args.len() >= 3 && args[1] == "--all" {
-            show_all = true;
-            args.remove(1);
-        } else if args.len() >= 3 && args[1] == "--json" {
-            as_json = true;
-            args.remove(1);
-        } else {
-            break;
+    let mut bash = false;
+    let mut checks = true;
+    let mut words: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print_usage();
+                return;
+            }
+            "--version" => {
+                println!("errorobserver {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--all" => show_all = true,
+            "--no-checks" => checks = false,
+            "--json" => as_json = true,
+            "--bash" => bash = true,
+            "--exclude-post" => excluded_post = args.next(),
+            "--bash-evaluate" => {
+                let root = find_root_or_exit();
+                run_bash_evaluation(&root);
+                return;
+            }
+            _ => words.push(arg),
         }
     }
-    if args.len() < 2 || args[1].starts_with("--") {
-        println!("Usage: errorobserver \"<error message>\"");
-        println!("       errorobserver --bash \"<request>\"");
-        println!("       errorobserver --bash-evaluate");
-        println!("       errorobserver --all \"<error message>\"");
-        println!("       errorobserver --exclude-post <url> \"<error message>\"");
+
+    let root = find_root_or_exit();
+    if bash {
+        run_bash(&root, &words.join(" "));
+        return;
+    }
+
+    let full_input = read_input(&words);
+    if full_input.trim().is_empty() {
+        print_usage();
         std::process::exit(2);
     }
-    let input = args[1..].join(" ");
+    let input = error_lines(&full_input);
 
     let classifier = match Classifier::load(&format!("{}/models/classifier.json", root)) {
         Ok(classifier) => classifier,
         Err(error) => {
-            println!("Error: model unavailable ({}). Run train_classifier.py.", error);
+            eprintln!("Error: classifier unavailable ({}). Run train_classifier.py.", error);
             std::process::exit(1);
         }
     };
@@ -202,7 +492,14 @@ fn main() {
             None
         }
     };
-    let diagnosis = knowledge.as_ref().and_then(|k| k.diagnose(&input));
+    let system = this_system();
+    let live = system::LiveSystem::new();
+    let mut diagnosis = match &knowledge {
+        Some(k) if checks && cfg!(unix) && system.is_some() => k.diagnose_with(&full_input, &live),
+        Some(k) => k.diagnose(&full_input),
+        None => None,
+    };
+    fit_to_system(&system, &mut diagnosis);
     let rules = Rules::load_builtin();
     let safety = SafetyChecker::new();
 
@@ -214,7 +511,7 @@ fn main() {
     }
 
     let unknown = classifier.unknown_words(&input);
-    if !unknown.is_empty() {
+    if show_all && !unknown.is_empty() {
         println!("Unknown terms (ignored): {}", unknown.join(", "));
     }
 
@@ -309,14 +606,19 @@ fn main() {
             for command in &found.commands {
                 print_checked(&safety, command);
             }
+            release_note(&system, &found.commands);
+            println!();
+            println!("Review each command before running it.");
         }
         Some(found) => {
             println!("No confident fix.");
             println!("Note: {}", found.explanation);
-            println!();
-            println!("Checks:");
-            for command in &found.commands {
-                print_checked(&safety, command);
+            if !found.commands.is_empty() {
+                println!();
+                println!("Checks:");
+                for command in &found.commands {
+                    print_checked(&safety, command);
+                }
             }
         }
         None => println!("No confident fix."),

@@ -7,6 +7,7 @@ pub trait Translator {
 
 pub struct Translation {
     pub command: String,
+    pub original: String,
     pub matched_request: String,
     pub similarity: f64,
     pub adapted: bool,
@@ -295,6 +296,7 @@ impl RetrievalTranslator {
             }
             results.push(Translation {
                 adapted: command != pair.command,
+                original: pair.command.clone(),
                 command,
                 matched_request: pair.request.clone(),
                 similarity,

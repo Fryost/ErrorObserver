@@ -1,9 +1,14 @@
+import re
 from pathlib import Path
 
 import bashlex
 
 COMMANDS_FILE = Path(__file__).parent / "data" / "ubuntu_commands.txt"
-OTHER_DISTROS = {"pacman", "yum", "dnf", "zypper", "emerge", "eselect", "equery", "apk", "brew", "port", "pkg", "pkg_add", "rpm", "portage", "xbps-install"}
+EXTRA_FILE = Path(__file__).parent / "data" / "extra_commands.txt"
+OTHER_DISTROS = {"pacman", "yum", "dnf", "zypper", "emerge", "eselect", "equery", "apk", "brew", "port", "pkg", "pkg_add", "rpm", "portage", "xbps-install", "pbcopy", "pbpaste", "md5", "launchctl", "diskutil", "osascript", "sw_vers", "softwareupdate", "dscl"}
+MINIMUM_USES = 3
+SCRIPT_FILE = re.compile(r"\.(sh|bash|py|rb|pl|js|php|exe|bat|txt)$", re.IGNORECASE)
+PLACEHOLDER = re.compile(r"^(cmd\d*|command\d+|foo\d*|bar|baz|qux|some_?command\w*|some_?program\w*|your_?\w+|my_?(script|command|program|prog|app)\w*|prog\d*|program\d*|process\d*|script\d*|xxx|todo)$", re.IGNORECASE)
 WRAPPERS = {"sudo", "xargs", "nohup", "time", "env", "nice", "ionice", "watch", "exec", "command", "builtin", "stdbuf", "timeout", "strace", "unbuffer"}
 TAKES_VALUE = {"-n", "-u", "-g", "-I", "-i", "-P", "-L", "-s", "-d", "-E", "-a", "-c", "-k", "-s"}
 FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir"}
@@ -15,7 +20,31 @@ def known_commands():
 	global _known
 	if _known is None:
 		_known = set(COMMANDS_FILE.read_text(encoding="utf-8").split())
+		if EXTRA_FILE.exists():
+			_known |= set(EXTRA_FILE.read_text(encoding="utf-8").split())
 	return _known
+
+
+def save_extra_commands(commands):
+	global _known
+	base = set(COMMANDS_FILE.read_text(encoding="utf-8").split())
+	counts = {}
+	for command in commands:
+		try:
+			programs = set(programs_in(command))
+		except Exception:
+			continue
+		for program in programs:
+			counts[program] = counts.get(program, 0) + 1
+	extra = []
+	for program, count in counts.items():
+		looks_like_name = program[:1].isalpha() and all(c.isalnum() or c in "._+-" for c in program) and not SCRIPT_FILE.search(program)
+		if count >= MINIMUM_USES and looks_like_name and program not in OTHER_DISTROS and not PLACEHOLDER.match(program) and program not in base:
+			extra.append(program)
+	EXTRA_FILE.parent.mkdir(exist_ok=True)
+	EXTRA_FILE.write_text("\n".join(sorted(extra)) + "\n", encoding="utf-8")
+	_known = None
+	return len(extra)
 
 
 def words_of(node):
@@ -79,7 +108,7 @@ def programs_in(command):
 
 
 def is_known(program):
-	if program in OTHER_DISTROS:
+	if program in OTHER_DISTROS or PLACEHOLDER.match(program):
 		return False
 	if program.startswith(("$", "./", "~/", "{")) or "$(" in program or "`" in program:
 		return True
