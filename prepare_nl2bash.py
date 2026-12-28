@@ -7,10 +7,6 @@ import pandas as pd
 
 SOURCE = "https://raw.githubusercontent.com/TellinaTool/nl2bash/master/data/bash/"
 EXTRA = "westenfelder/NL2SH-ALFA"
-# Usage: python prepare_nl2bash.py [extra] [tldr]
-#   extra: add the NL2SH-ALFA training pairs
-#   tldr:  add the tldr pages (common and Linux), split by command into train and test
-#   man:   add training pairs made from the man pages of common commands (see man_pairs.py)
 OUTPUT = Path(__file__).parent / "output"
 TEST_SHARE = 10
 
@@ -88,7 +84,6 @@ def load_extra(test):
 
 
 def load_alfa_test():
-	# The NL2SH-ALFA test pairs, so that no added training pair repeats one of them.
 	try:
 		from huggingface_hub import hf_hub_download, list_repo_files
 
@@ -114,7 +109,6 @@ def load_tldr(test, alfa_requests, alfa_commands):
 	is_overlap = (table["split"] == "train") & (table["request"].map(same_request).isin(test_requests) | table["command"].map(same_command).isin(test_commands))
 	print("Removed (overlap with test sets):", int(is_overlap.sum()))
 	table = table[~is_overlap]
-	# The tldr test pairs are checked here; training pairs are checked with the others in clean_training.
 	is_bad_test = (table["split"] == "test") & table["command"].map(lambda command: problem(command) is not None)
 	print("Removed (invalid or non-Ubuntu command, tldr test):", int(is_bad_test.sum()))
 	return table[~is_bad_test]
@@ -123,8 +117,6 @@ def load_tldr(test, alfa_requests, alfa_commands):
 def clean_training(pairs):
 	from bash_check import problem, save_extra_commands
 
-	# Programs outside Ubuntu's archive are accepted only from NL2Bash and NL2SH-ALFA: tldr has pages
-	# for many tools that are not in Ubuntu, and they must not pass because they have 3+ examples.
 	trusted = pairs[(pairs["split"] == "train") & (~pairs["source"].isin(["tldr", "man"]))]
 	added = save_extra_commands(trusted["command"])
 	print("Programs outside Ubuntu's archive accepted (used in 3+ training pairs):", added)
@@ -140,8 +132,10 @@ def main():
 	test = pairs[pairs["split"] == "test"]
 	if "extra" in sys.argv[1:]:
 		pairs = pd.concat([pairs, load_extra(test)], ignore_index=True)
-	if "tldr" in sys.argv[1:]:
+	alfa_requests, alfa_commands = set(), set()
+	if "tldr" in sys.argv[1:] or "man" in sys.argv[1:]:
 		alfa_requests, alfa_commands = load_alfa_test()
+	if "tldr" in sys.argv[1:]:
 		pairs = pd.concat([pairs, load_tldr(test, alfa_requests, alfa_commands)], ignore_index=True)
 
 	pairs = pairs.drop_duplicates(subset=["request", "command"])
@@ -153,6 +147,10 @@ def main():
 		training = pairs[pairs["split"] == "train"]
 		real = training[~training["source"].isin(["tldr", "man"])]
 		made = pd.DataFrame(build(list(training["command"]), list(real["command"]), problem))
+		test_commands = set(test["command"].map(same_command)) | alfa_commands
+		is_overlap = made["command"].map(same_command).isin(test_commands)
+		print("Man page pairs removed (same command as a test answer):", int(is_overlap.sum()))
+		made = made[~is_overlap]
 		print("Man page pairs added:", len(made), "from", made["command"].str.split().str[0].nunique(), "programs")
 		pairs = pd.concat([pairs, made], ignore_index=True).drop_duplicates(subset=["request", "command"])
 	OUTPUT.mkdir(exist_ok=True)

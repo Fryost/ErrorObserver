@@ -1,0 +1,7 @@
+[package]
+name = "errorobserver-gui"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+eframe = "0.38.1"

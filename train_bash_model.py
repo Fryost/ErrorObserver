@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 import random
+import re
 import sys
 import time
 import zlib
@@ -35,17 +36,25 @@ POSSIBLE_SCORE = -0.15
 
 _manual = None
 _uses_manual = False
-# Beginner mode: answers may only use common commands (data/common_commands.txt, built by
-# build_common.py, plus programs used at least COMMON_USES times in NL2Bash and NL2SH-ALFA).
+# Beginner mode: answers may only use common commands: data/common_commands.txt (built by
+# build_common.py), programs used at least COMMON_USES times in NL2Bash (commands people posted
+# online; NL2SH-ALFA is left out because it has tldr-style examples for hundreds of niche tools),
+# and a few beginner staples.
 COMMON_FILE = ROOT / "data" / "common_commands.txt"
-COMMON_USES = 3
-_common = None
+COMMON_USES = 5
+COMMON_EXTRA = {"nmcli", "htop", "nano", "zip", "unzip", "curl", "tree"}
+# The manual suggestions keep the wider list the model was trained with (programs used 3+ times in
+# NL2Bash or NL2SH-ALFA): changing the model's input away from training made answers worse.
+RETRIEVAL_USES = 3
+COMMAND_NAME = re.compile(r"^[a-z0-9][\w.+-]*$")
+_common = {}
 _all_commands = False
 
 
-def common_commands():
-	global _common
-	if _common is None:
+def common_commands(for_retrieval=False):
+	# for_retrieval: the wider list used for the manual suggestions; otherwise the beginner list
+	# that answers must stay within.
+	if for_retrieval not in _common:
 		from manual import main_programs
 
 		found = set()
@@ -53,15 +62,20 @@ def common_commands():
 			found = set(COMMON_FILE.read_text(encoding="utf-8").split())
 		training, validation, _ = load_splits()
 		seen = pd.concat([training, validation])
+		sources = ["nl2bash", "nl2sh-alfa"] if for_retrieval else ["nl2bash"]
 		if "source" in seen.columns:
-			seen = seen[~seen["source"].isin(["tldr", "man"])]
+			seen = seen[seen["source"].isin(sources)]
 		counts = {}
 		for command in seen["command"]:
 			for program in main_programs(command):
 				counts[program] = counts.get(program, 0) + 1
-		found |= {program for program, count in counts.items() if count >= COMMON_USES}
-		_common = found
-	return _common
+		if for_retrieval:
+			found |= {program for program, count in counts.items() if count >= RETRIEVAL_USES}
+		else:
+			found |= {program for program, count in counts.items() if count >= COMMON_USES and COMMAND_NAME.match(program)}
+			found |= COMMON_EXTRA
+		_common[for_retrieval] = found
+	return _common[for_retrieval]
 
 
 def usable(command):
@@ -84,7 +98,7 @@ def use_manual(enabled):
 
 		training, validation, _ = load_splits()
 		seen = pd.concat([training, validation])
-		_manual = Manual(list(zip(seen["request"], seen["command"])), common=None if _all_commands else common_commands())
+		_manual = Manual(list(zip(seen["request"], seen["command"])), common=None if _all_commands else common_commands(for_retrieval=True))
 		print("Manual:", len(_manual.pages), "commands", file=sys.stderr)
 
 
