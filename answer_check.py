@@ -5,11 +5,6 @@ import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 
-# The Stack Exchange dataset pairs about a quarter of the questions with an answer
-# from a different question. A stray answer looks like a random answer from the
-# same site, so a model is trained to tell real pairs from shuffled pairs, and the
-# share of shuffled-looking pairs at each score gives the chance that a post's
-# answer is a stray.
 
 TECHNICAL = re.compile(r"[A-Za-z0-9_.+-]*[0-9_./+-][A-Za-z0-9_.+-]*")
 WORD = re.compile(r"[A-Za-z][A-Za-z0-9_.+-]{2,}")

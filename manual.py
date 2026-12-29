@@ -7,9 +7,6 @@ from pathlib import Path
 
 from bash_check import WRAPPERS, programs_in
 
-# Gives the translator the manual: for a request it finds the likely commands (BM25 over their man
-# page summaries and the training requests that used them) and the man page paragraphs that match
-# the request best. The result is added to the model's input.
 MANUAL_FILE = Path(__file__).parent / "data" / "manual.jsonl.gz"
 COMMANDS_SHOWN = 5
 MANUALS_SHOWN = 2
@@ -36,7 +33,6 @@ def words_of(text):
 
 
 class Index:
-	# Okapi BM25 over a list of token lists.
 	def __init__(self, documents, k1=1.2, b=0.75):
 		self.k1 = k1
 		self.b = b
@@ -119,15 +115,11 @@ def shorten(text, limit):
 
 class Manual:
 	def __init__(self, pairs=None, path=MANUAL_FILE, common=None):
-		# pairs: (request, command) training pairs; their requests describe what each command is used for.
-		# common: if given, only these commands are suggested (a request that names another tool still gets it).
 		self.pages = {}
 		with gzip.open(path, "rt", encoding="utf-8") as file:
 			for line in file:
 				entry = json.loads(line)
 				self.pages[entry["name"]] = entry
-		# Two signals: the training requests most like this one vote for the programs they used, and
-		# BM25 over the man page names and summaries covers commands with few or no training examples.
 		self.examples = []
 		self.example_requests = []
 		requests = []
@@ -150,8 +142,6 @@ class Manual:
 		self.shown = {}
 
 	def programs(self, command):
-		# The programs in a command that have a manual page. A subcommand with its own page is
-		# used instead of the main program (git commit -> git-commit).
 		found = []
 		for program in main_programs(command):
 			match = re.search(r"(?:^|[\s|;&(/])" + re.escape(program) + r"\s+([a-z][\w-]*)", str(command))
@@ -162,8 +152,6 @@ class Manual:
 		return found
 
 	def commands_for(self, request, count=COMMANDS_SHOWN, skip_same=False):
-		# skip_same: leave training pairs with this exact request out of the vote. Training uses it,
-		# or every training request would find itself and retrieval would look perfect.
 		key = (request, count, skip_same)
 		if key not in self.found:
 			self.found[key] = self.rank_commands(request, count, skip_same)
@@ -234,9 +222,6 @@ class Manual:
 		return shown
 
 	def context(self, request, command=None, chance=None):
-		# Returns the manual text for a request. During training, command is the correct answer and
-		# chance a random.Random: half the time the correct programs are added to what retrieval found
-		# (like the oracle manuals in DocPrompting), and sometimes the manual is left out entirely.
 		training = command is not None and chance is not None
 		names = self.commands_for(request, skip_same=training)
 		manuals = names[:MANUALS_SHOWN]
@@ -267,7 +252,6 @@ class Manual:
 
 
 def check(pairs, manual, count=COMMANDS_SHOWN):
-	# Share of pairs whose main program is among the commands retrieval shows.
 	hits = 0
 	total = 0
 	for request, command in pairs:
@@ -278,3 +262,119 @@ def check(pairs, manual, count=COMMANDS_SHOWN):
 		if programs[0] in manual.commands_for(request, count):
 			hits += 1
 	return hits, total
+
+
+OPTION_WORD = re.compile(r"(?<![\w/.\-])(-{1,2}[A-Za-z0-9?][\w\-]*)")
+NUMERIC = re.compile(r"^-[0-9]+$")
+UNCHECKED = {"openssl", "ip", "ffmpeg", "java", "python", "python3", "perl", "ruby", "php", "node", "gcc", "g++", "make", "convert", "mogrify", "magick", "bash", "sh", "zsh", "awk", "gawk", "mawk"}
+FIND_NO_VALUE = {"-print", "-print0", "-delete", "-empty", "-ls", "-quit", "-prune", "-depth", "-daystart", "-xdev", "-mount", "-true", "-false", "-not", "-o", "-a", "-or", "-and", "-follow", "-nouser", "-nogroup", "-readable", "-writable", "-executable", "-noleaf", "-H", "-L", "-P"}
+FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir"}
+FIND_SIZE = re.compile(r"^[+-]?[0-9]+[bcwkMG]?$")
+
+
+def documented_options(entry):
+	if "_options" not in entry:
+		found = set()
+		for text in [entry["summary"]] + entry["paragraphs"]:
+			for match in OPTION_WORD.findall(text):
+				found.add(match.rstrip("-"))
+		entry["_options"] = found
+	return entry["_options"]
+
+
+def flag_problems(word, options):
+	if word in options:
+		return []
+	if word.startswith("--"):
+		name = word.split("=", 1)[0]
+		return [] if name in options else [name]
+	body = word[1:]
+	if body.isalpha():
+		return ["-" + letter for letter in body if "-" + letter not in options]
+	first = "-" + body[0]
+	return [] if first in options else [first]
+
+
+class FlagCheck:
+	def __init__(self, manual):
+		self.manual = manual
+
+	def page_for(self, program, words):
+		pages = self.manual.pages
+		name = program.rsplit("/", 1)[-1]
+		if len(words) > 0 and not words[0].startswith("-") and name + "-" + words[0] in pages:
+			return pages[name + "-" + words[0]], words[1:]
+		if name not in pages or name in UNCHECKED:
+			return None, words
+		entry = pages[name]
+		if len(entry["paragraphs"]) >= 250 or len(documented_options(entry)) < 3:
+			return None, words
+		return entry, words
+
+	def problems(self, command):
+		from bash_check import WRAPPERS, bashlex, command_nodes, words_of
+
+		try:
+			trees = bashlex.parse(command.strip())
+		except Exception:
+			return []
+		nodes = []
+		for tree in trees:
+			command_nodes(tree, nodes)
+		found = []
+		for node in nodes:
+			words = words_of(node)
+			while len(words) > 0 and "=" in words[0] and not words[0].startswith("="):
+				words = words[1:]
+			found.extend(self.check_words(words))
+		return found
+
+	def check_words(self, words):
+		found = []
+		while len(words) > 0:
+			program = words[0]
+			rest = words[1:]
+			if program in WRAPPERS:
+				position = 0
+				while position < len(rest) and rest[position].startswith("-"):
+					position += 1
+				if program in ["sudo", "xargs", "timeout"] and position < len(rest) and program == "timeout":
+					position += 1
+				words = rest[position:]
+				continue
+			if program == "find":
+				return found + self.check_find(rest)
+			entry, arguments = self.page_for(program, rest)
+			if entry is None:
+				return found
+			options = documented_options(entry)
+			for word in arguments:
+				if word == "--":
+					break
+				if word.startswith("-") and len(word) > 1 and NUMERIC.match(word) is None:
+					found.extend(program + " " + problem for problem in flag_problems(word, options))
+			return found
+		return found
+
+	def check_find(self, words):
+		entry = self.manual.pages.get("find")
+		found = []
+		position = 0
+		while position < len(words):
+			word = words[position]
+			if word in FIND_RUNS:
+				end = position + 1
+				while end < len(words) and words[end] not in [";", "+", "\\;"]:
+					end += 1
+				found.extend(self.check_words(words[position + 1:end]))
+				position = end + 1
+				continue
+			if word == "-size" and position + 1 < len(words) and FIND_SIZE.match(words[position + 1]) is None:
+				found.append("find -size " + words[position + 1])
+			if entry is not None and word.startswith("-") and len(word) > 1 and NUMERIC.match(word) is None:
+				if word not in documented_options(entry):
+					found.append("find " + word)
+				if word not in FIND_NO_VALUE:
+					position += 1
+			position += 1
+		return found

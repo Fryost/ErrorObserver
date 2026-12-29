@@ -5,13 +5,9 @@ from pathlib import Path
 
 from build_manual import ALIASES, BUILTINS
 
-# Builds data/common_commands.txt: the commands a normal Ubuntu install has (packages with priority
-# required, important or standard), plus shell builtins. The translator suggests only these, and
-# commands used often in the real training data (added when it loads). Runs on Ubuntu.
 ROOT = Path(__file__).parent
 OUTPUT = ROOT / "data" / "common_commands.txt"
 PRIORITIES = ("required", "important", "standard")
-# Subcommands with their own man page (git commit -> git-commit) come from these packages.
 SUBCOMMAND_PACKAGES = ["git-man"]
 
 

@@ -22,29 +22,20 @@ ALFA = "westenfelder/NL2SH-ALFA"
 SETTINGS = "translator.json"
 PREFIX = "Bash: "
 MAX_REQUEST = 96
-# With the manual the input holds the request, the likely commands and man page paragraphs.
 MAX_INPUT = 512
 MAX_COMMAND = 128
 VALIDATION_SHARE = 5
 CANDIDATES = 10
 SHOWN = 3
-# Confidence levels from the model's own score (length-normalised log-probability of the
-# first valid candidate), tuned on the judged NL2SH-ALFA test requests (tune_bash_confidence.py).
 CONFIDENT_SCORE = -0.05
 POSSIBLE_SCORE = -0.15
 
 
 _manual = None
 _uses_manual = False
-# Beginner mode: answers may only use common commands: data/common_commands.txt (built by
-# build_common.py), programs used at least COMMON_USES times in NL2Bash (commands people posted
-# online; NL2SH-ALFA is left out because it has tldr-style examples for hundreds of niche tools),
-# and a few beginner staples.
 COMMON_FILE = ROOT / "data" / "common_commands.txt"
 COMMON_USES = 5
 COMMON_EXTRA = {"nmcli", "htop", "nano", "zip", "unzip", "curl", "tree"}
-# The manual suggestions keep the wider list the model was trained with (programs used 3+ times in
-# NL2Bash or NL2SH-ALFA): changing the model's input away from training made answers worse.
 RETRIEVAL_USES = 3
 COMMAND_NAME = re.compile(r"^[a-z0-9][\w.+-]*$")
 _common = {}
@@ -52,8 +43,6 @@ _all_commands = False
 
 
 def common_commands(for_retrieval=False):
-	# for_retrieval: the wider list used for the manual suggestions; otherwise the beginner list
-	# that answers must stay within.
 	if for_retrieval not in _common:
 		from manual import main_programs
 
@@ -78,10 +67,20 @@ def common_commands(for_retrieval=False):
 	return _common[for_retrieval]
 
 
+_flag_check = None
+
+
 def usable(command):
-	# A candidate the tool may show: valid Bash with known programs, and in beginner mode only common ones.
+	global _flag_check
 	if problem(command) is not None:
 		return False
+	if _manual is not None:
+		if _flag_check is None:
+			from manual import FlagCheck
+
+			_flag_check = FlagCheck(_manual)
+		if len(_flag_check.problems(command)) > 0:
+			return False
 	if _all_commands:
 		return True
 	from manual import main_programs
@@ -103,7 +102,6 @@ def use_manual(enabled):
 
 
 def inputs_for(requests, commands=None, chance=None):
-	# The model's input text. During training, commands (the correct answers) and chance shape the manual.
 	texts = []
 	for i in range(len(requests)):
 		text = PREFIX + str(requests[i])
@@ -123,7 +121,6 @@ _shown = [0]
 
 
 def show_done(done, total, started):
-	# A progress line about every 50 requests, on stderr so it never mixes with results.
 	if done == 0:
 		_shown[0] = 0
 		return
@@ -215,8 +212,20 @@ def train(arguments):
 	chance = random.Random(7)
 
 	tokenizer = AutoTokenizer.from_pretrained(arguments.model)
-	model = AutoModelForSeq2SeqLM.from_pretrained(arguments.model).to(target)
-	optimizer = torch.optim.AdamW(model.parameters(), lr=arguments.learning_rate, weight_decay=0.01)
+	model = AutoModelForSeq2SeqLM.from_pretrained(arguments.model)
+	if arguments.bf16_weights:
+		model = model.to(torch.bfloat16)
+	model = model.to(target)
+	if arguments.gradient_checkpointing:
+		model.config.use_cache = False
+		model.gradient_checkpointing_enable()
+	if arguments.optimizer == "adafactor":
+		from transformers.optimization import Adafactor
+
+		optimizer = Adafactor(model.parameters(), lr=arguments.learning_rate, scale_parameter=False, relative_step=False, warmup_init=False, weight_decay=0.0)
+	else:
+		optimizer = torch.optim.AdamW(model.parameters(), lr=arguments.learning_rate, weight_decay=0.01)
+	saved = Path(arguments.save_dir)
 	steps = math.ceil(len(training) / (arguments.batch_size * arguments.accumulate)) * arguments.epochs
 	schedule = get_linear_schedule_with_warmup(optimizer, int(steps * 0.05), steps)
 
@@ -251,11 +260,11 @@ def train(arguments):
 		if current < best:
 			best = current
 			waited = 0
-			SAVED.mkdir(parents=True, exist_ok=True)
-			model.save_pretrained(SAVED)
-			tokenizer.save_pretrained(SAVED)
-			(SAVED / SETTINGS).write_text(json.dumps({"base": arguments.model, "manual": _uses_manual}), encoding="utf-8")
-			print("Saved:", SAVED)
+			saved.mkdir(parents=True, exist_ok=True)
+			model.save_pretrained(saved)
+			tokenizer.save_pretrained(saved)
+			(saved / SETTINGS).write_text(json.dumps({"base": arguments.model, "manual": _uses_manual}), encoding="utf-8")
+			print("Saved:", saved)
 		else:
 			waited += 1
 			if waited >= arguments.patience:
@@ -430,7 +439,7 @@ def translate(model, tokenizer, target, request):
 
 
 def predict(arguments):
-	model, tokenizer, target = load_trained()
+	model, tokenizer, target = load_trained(Path(arguments.model_dir))
 	result = translate(model, tokenizer, target, arguments.request)
 	if arguments.json:
 		print(json.dumps(result))
@@ -446,7 +455,7 @@ def predict(arguments):
 
 def serve(arguments):
 	import sys
-	model, tokenizer, target = load_trained()
+	model, tokenizer, target = load_trained(Path(arguments.model_dir))
 	print(json.dumps({"ready": True, "device": str(target)}), flush=True)
 	for line in sys.stdin:
 		request = line.strip()
@@ -473,6 +482,10 @@ def main():
 	training.add_argument("--patience", type=int, default=2)
 	training.add_argument("--no-manual", action="store_true", help="train without man page context (the old setup)")
 	training.add_argument("--limit", type=int, default=0, help="stop each epoch after this many pairs (quick test)")
+	training.add_argument("--save-dir", default=str(SAVED), help="folder for the trained model")
+	training.add_argument("--optimizer", choices=["adamw", "adafactor"], default="adamw")
+	training.add_argument("--bf16-weights", action="store_true", help="keep weights in bfloat16 (less memory)")
+	training.add_argument("--gradient-checkpointing", action="store_true", help="less memory, slower")
 
 	evaluating = actions.add_parser("evaluate")
 	evaluating.add_argument("--batch-size", type=int, default=2)
@@ -488,8 +501,10 @@ def main():
 	predicting = actions.add_parser("predict")
 	predicting.add_argument("request")
 	predicting.add_argument("--json", action="store_true")
+	predicting.add_argument("--model-dir", default=str(SAVED))
 
 	serving = actions.add_parser("serve")
+	serving.add_argument("--model-dir", default=str(SAVED))
 
 	for action in [training, evaluating, scoring, predicting, serving]:
 		action.add_argument("--all-commands", action="store_true", help="allow any Ubuntu command, not only common ones")

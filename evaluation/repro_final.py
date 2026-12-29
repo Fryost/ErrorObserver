@@ -1,5 +1,3 @@
-"""Final test: the 36 reproducible in-scope errors from the new 200-error sample.
-Written before running ErrorObserver on any of them; run once, no changes afterwards."""
 import json
 import sys
 

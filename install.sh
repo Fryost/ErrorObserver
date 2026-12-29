@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Installs ErrorObserver from an unpacked release folder.
-# Usage: ./install.sh          (system-wide, into /usr/local; needs sudo)
-#        ./install.sh --user   (for this user only, into ~/.local)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"

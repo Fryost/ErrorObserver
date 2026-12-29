@@ -1,9 +1,3 @@
-"""Reproduce real errors on this Ubuntu 24.04 system and check ErrorObserver's fixes by running them.
-
-Each scenario: set up a broken state (as root), trigger the error (as the user),
-run ErrorObserver on the real output (as the user, with system checks), apply the
-suggested commands, rerun a verification command, and undo the setup.
-"""
 import json
 import subprocess
 import sys

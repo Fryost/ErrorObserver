@@ -7,17 +7,12 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-# Builds data/manual.jsonl.gz: the man pages of the commands the translator may use, split into
-# paragraphs (one option or one idea each). Runs on Ubuntu with man-db installed.
-# Usage: python3 build_manual.py <folder with man1/ man6/ man8/> [output]
 SECTIONS = ["1", "8", "6"]
 SKIPPED = {"SEE ALSO", "AUTHOR", "AUTHORS", "COPYRIGHT", "REPORTING BUGS", "BUGS", "HISTORY", "COLOPHON", "AVAILABILITY", "LICENSE", "COPYING", "ACKNOWLEDGEMENTS", "ACKNOWLEDGMENTS", "TRANSLATION", "CONFORMING TO", "STANDARDS"}
 MAX_PARAGRAPHS = 250
 MAX_LENGTH = 400
 HEADER = re.compile(r"^[A-Z][A-Z0-9 ,/()-]*$")
-# Commands whose page is installed under another name on Ubuntu.
 ALIASES = {"awk": ["mawk", "gawk"], "which": ["which.debianutils"], "rename": ["file-rename"], "python": ["python3"], "php": ["php8.3"], "wine": ["wine-stable"]}
-# Shell builtins have no page of their own; their documentation is in bash(1).
 BUILTINS = ["alias", "bg", "bind", "builtin", "caller", "cd", "command", "compgen", "complete", "declare", "dirs", "disown", "enable", "eval", "exec", "exit", "export", "fc", "fg", "getopts", "hash", "help", "history", "jobs", "let", "local", "mapfile", "popd", "pushd", "read", "readarray", "readonly", "return", "set", "shift", "shopt", "source", "suspend", "times", "trap", "type", "typeset", "ulimit", "umask", "unalias", "unset", "wait"]
 
 
@@ -104,7 +99,6 @@ def shorten(paragraph):
 
 
 def chunks(text):
-	# Splits a long builtin description into pieces of about MAX_LENGTH characters.
 	pieces = []
 	words = text.split()
 	current = []

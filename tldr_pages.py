@@ -4,7 +4,6 @@ import zipfile
 import zlib
 from urllib.request import urlopen
 
-# tldr pages (CC BY 4.0, https://github.com/tldr-pages/tldr): short, reviewed examples of everyday commands.
 SOURCE = "https://codeload.github.com/tldr-pages/tldr/zip/refs/heads/main"
 FOLDERS = ["pages/linux/", "pages/common/"]
 TEST_SHARE = 10
@@ -49,8 +48,6 @@ def download():
 
 
 def fill(text):
-	# Returns text with every {{placeholder}} replaced by a concrete value, or None if a
-	# placeholder stands for a whole command (those examples teach nothing about Bash itself).
 	failed = []
 
 	def value_of(match):
@@ -91,7 +88,6 @@ def describe(text):
 
 
 def split_for(name):
-	# The split is by command, as in the neulab/tldr dataset: test commands never appear in training.
 	if zlib.crc32(("tldr:" + name).encode("utf-8")) % 100 < TEST_SHARE:
 		return "test"
 	return "train"
