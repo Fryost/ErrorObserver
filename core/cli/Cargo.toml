@@ -14,4 +14,5 @@ fixes = { path = "../fixes" }
 safety = { path = "../safety" }
 translator = { path = "../translator" }
 serde_json.workspace = true
+flate2 = "1"
 regex.workspace = true

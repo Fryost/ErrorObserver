@@ -1,13 +1,27 @@
-// Read-only facts about the running system, for the knowledge base's system rules.
-// Nothing here changes the system: it reads files under /etc, /proc and /var/lib/apt,
-// and runs only "apt-cache policy" and "locale -a", each with a time limit.
-
 use knowledge::{Facts, FileState, PackageState};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 const TIME_LIMIT: Duration = Duration::from_secs(3);
+const SIMULATION_LIMIT: Duration = Duration::from_secs(15);
+const TOOL_FOLDERS: [&str; 14] = [
+    ".local/bin",
+    "bin",
+    ".cargo/bin",
+    "go/bin",
+    ".pyenv/bin",
+    ".pyenv/shims",
+    ".rbenv/bin",
+    ".rbenv/shims",
+    ".rvm/bin",
+    "miniconda3/bin",
+    "anaconda3/bin",
+    ".deno/bin",
+    ".bun/bin",
+    ".dotnet",
+];
+const LIBRARY_FOLDERS: [&str; 7] = ["/usr/local/lib", "/usr/local/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib", "/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/local/lib/x86_64-linux-gnu"];
 const PACKAGE_MANAGERS: [&str; 6] = ["apt", "apt-get", "dpkg", "aptitude", "unattended-upgr", "synaptic"];
 
 fn run(program: &str, arguments: &[&str]) -> Option<String> {
@@ -34,6 +48,23 @@ fn run(program: &str, arguments: &[&str]) -> Option<String> {
     }
     let output = child.wait_with_output().ok()?;
     Some(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn run_with_status(program: &str, arguments: &[&str]) -> Option<bool> {
+    let mut child = Command::new(program).args(arguments).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.success()),
+            Ok(None) if started.elapsed() > SIMULATION_LIMIT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    }
 }
 
 fn safe_name(name: &str) -> bool {
@@ -92,12 +123,13 @@ impl LiveSystem {
         use std::os::unix::fs::MetadataExt;
         let metadata = match std::fs::metadata(path) {
             Ok(metadata) => metadata,
-            Err(_) => return FileState { exists: false, readable: false, writable: false, is_dir: false },
+            Err(_) => return FileState { exists: false, readable: false, writable: false, is_dir: false, mine: false },
         };
         let mode = metadata.mode();
         let is_dir = metadata.is_dir();
+        let mine = Some(metadata.uid()) == self.user;
         if self.user == Some(0) {
-            return FileState { exists: true, readable: true, writable: true, is_dir };
+            return FileState { exists: true, readable: true, writable: true, is_dir, mine };
         }
         let shift = if Some(metadata.uid()) == self.user {
             6
@@ -108,13 +140,13 @@ impl LiveSystem {
         };
         let bits = (mode >> shift) & 7;
         let readable = bits & 4 != 0 && (!is_dir || bits & 1 != 0);
-        FileState { exists: true, readable, writable: bits & 2 != 0, is_dir }
+        FileState { exists: true, readable, writable: bits & 2 != 0, is_dir, mine }
     }
 
     #[cfg(not(unix))]
     fn access(&self, path: &str) -> FileState {
         let exists = Path::new(path).exists();
-        FileState { exists, readable: exists, writable: exists, is_dir: Path::new(path).is_dir() }
+        FileState { exists, readable: exists, writable: exists, is_dir: Path::new(path).is_dir(), mine: exists }
     }
 }
 
@@ -220,12 +252,32 @@ impl Facts for LiveSystem {
         }
         let mut folders: Vec<String> = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/snap/bin", "/usr/games"].iter().map(|f| f.to_string()).collect();
         if let Ok(home) = std::env::var("HOME") {
-            folders.push(format!("{}/.local/bin", home));
-            folders.push(format!("{}/bin", home));
+            for folder in TOOL_FOLDERS {
+                folders.push(format!("{}/{}", home, folder));
+            }
+            for parent in [".nvm/versions/node", ".sdkman/candidates"] {
+                if let Ok(entries) = std::fs::read_dir(format!("{}/{}", home, parent)) {
+                    for entry in entries.flatten() {
+                        folders.push(format!("{}/bin", entry.path().to_string_lossy()));
+                        folders.push(format!("{}/current/bin", entry.path().to_string_lossy()));
+                    }
+                }
+            }
+        }
+        for folder in ["/usr/local/cuda/bin", "/usr/local/go/bin"] {
+            folders.push(folder.to_string());
         }
         if let Ok(entries) = std::fs::read_dir("/opt") {
             for entry in entries.flatten() {
                 folders.push(format!("{}/bin", entry.path().to_string_lossy()));
+                folders.push(entry.path().to_string_lossy().to_string());
+            }
+        }
+        if let Ok(path) = std::env::var("PATH") {
+            for part in path.split(':') {
+                if !part.is_empty() && part.starts_with('/') && !folders.iter().any(|f| f == part) {
+                    folders.push(part.to_string());
+                }
             }
         }
         for folder in folders {
@@ -303,6 +355,143 @@ impl Facts for LiveSystem {
 
     fn is_root(&self) -> bool {
         self.user == Some(0)
+    }
+
+    fn find_file(&self, name: &str) -> Option<String> {
+        if name.is_empty() || name.contains('/') || name.starts_with('.') {
+            return None;
+        }
+        let home = std::env::var("HOME").ok()?;
+        for folder in ["", "/Downloads", "/Desktop", "/Documents", "/Public", "/Music", "/Pictures", "/Videos"] {
+            let path = format!("{}{}/{}", home, folder, name);
+            if Path::new(&path).exists() {
+                return Some(path);
+            }
+        }
+        let path = format!("/tmp/{}", name);
+        if Path::new(&path).exists() {
+            return Some(path);
+        }
+        None
+    }
+
+    fn simulate_install(&self, package: &str) -> Option<bool> {
+        if !safe_name(package) {
+            return None;
+        }
+        let text = run_with_status("apt-get", &["-s", "-q", "install", "--", package])?;
+        Some(text)
+    }
+
+    fn owner_of(&self, path: &str) -> Option<String> {
+        if !path.starts_with('/') || path.contains("..") || !path.chars().all(|c| c.is_ascii_alphanumeric() || "/._+-".contains(c)) {
+            return None;
+        }
+        let text = run("dpkg", &["-S", path])?;
+        for line in text.lines() {
+            if let Some((packages, file)) = line.split_once(": ") {
+                if file.trim() == path {
+                    let first = packages.split(',').next()?.trim();
+                    return Some(first.split(':').next()?.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn list_dir(&self, folder: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder).map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn file_size(&self, path: &str) -> Option<u64> {
+        std::fs::metadata(path).ok().map(|m| m.len())
+    }
+
+    #[cfg(unix)]
+    fn mode(&self, path: &str) -> Option<u32> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| m.mode() & 0o7777)
+    }
+
+    fn port_users(&self, port: u32) -> Vec<String> {
+        let mut inodes = Vec::new();
+        for table in ["/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"] {
+            let text = std::fs::read_to_string(table).unwrap_or_default();
+            for line in text.lines().skip(1) {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields.len() < 10 {
+                    continue;
+                }
+                let local_port = fields[1].rsplit(':').next().and_then(|p| u32::from_str_radix(p, 16).ok());
+                let listening = !table.contains("tcp") || fields[3] == "0A";
+                if local_port == Some(port) && listening {
+                    inodes.push(format!("socket:[{}]", fields[9]));
+                }
+            }
+        }
+        let mut users = Vec::new();
+        if inodes.is_empty() {
+            return users;
+        }
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let pid = entry.file_name().to_string_lossy().to_string();
+                if !pid.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(fds) = std::fs::read_dir(format!("/proc/{}/fd", pid)) else { continue };
+                for fd in fds.flatten() {
+                    if let Ok(target) = std::fs::read_link(fd.path()) {
+                        if inodes.contains(&target.to_string_lossy().to_string()) {
+                            let name = std::fs::read_to_string(format!("/proc/{}/comm", pid)).unwrap_or_default().trim().to_string();
+                            let label = format!("{} (process {})", name, pid);
+                            if !users.contains(&label) {
+                                users.push(label);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if users.is_empty() {
+            users.push("unknown".to_string());
+        }
+        users
+    }
+
+    fn running(&self, names: &[&str]) -> Vec<String> {
+        let mut found = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let pid = entry.file_name().to_string_lossy().to_string();
+                if !pid.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let name = std::fs::read_to_string(format!("/proc/{}/comm", pid)).unwrap_or_default().trim().to_string();
+                if names.contains(&name.as_str()) && !found.contains(&name) {
+                    found.push(name);
+                }
+            }
+        }
+        found
+    }
+
+    fn library_locations(&self, name: &str) -> Vec<String> {
+        if !safe_name(name) {
+            return Vec::new();
+        }
+        let mut folders: Vec<String> = LIBRARY_FOLDERS.iter().map(|f| f.to_string()).collect();
+        if let Ok(entries) = std::fs::read_dir("/opt") {
+            for entry in entries.flatten() {
+                folders.push(format!("{}/lib", entry.path().to_string_lossy()));
+                folders.push(format!("{}/lib64", entry.path().to_string_lossy()));
+                folders.push(entry.path().to_string_lossy().to_string());
+            }
+        }
+        folders.into_iter().map(|f| format!("{}/{}", f, name)).filter(|p| Path::new(p).exists()).collect()
     }
 
     fn official_sources_file(&self) -> Option<String> {

@@ -1,7 +1,4 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-// A small window for both models: a problem goes to the error solver, an English request goes to
-// the Bash translator. Both run the errorobserver program next to this one, so the answers are the
-// same as in the terminal.
 use eframe::egui;
 use std::io::Write;
 use std::path::PathBuf;
@@ -16,7 +13,6 @@ const FONT_PATHS: [&str; 5] = [
     "/System/Library/Fonts/Supplemental/Arial.ttf",
 ];
 
-// Colors from the sketch: gray background, white boxes and white labels.
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(195, 195, 195);
 const BOX: egui::Color32 = egui::Color32::WHITE;
 const LABEL: egui::Color32 = egui::Color32::WHITE;
@@ -75,7 +71,6 @@ fn use_colors(context: &egui::Context) {
         widget.bg_fill = BOX;
         widget.weak_bg_fill = BOX;
     }
-    // Square corners everywhere.
     for widget in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,

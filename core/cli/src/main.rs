@@ -1,3 +1,5 @@
+mod explain;
+
 use classifier::Classifier;
 use consensus::Candidate;
 use fixes::Rules;
@@ -603,8 +605,14 @@ fn main() {
             println!("Diagnosis: {}", found.explanation);
             println!();
             println!("Fix:");
+            let manual = explain::Manual::load(Path::new(&format!("{}/data/manual.jsonl.gz", root)), &found.commands);
             for command in &found.commands {
                 print_checked(&safety, command);
+                if let Some(manual) = &manual {
+                    for line in manual.explain(command) {
+                        println!("      {}", line);
+                    }
+                }
             }
             release_note(&system, &found.commands);
             println!();
@@ -612,10 +620,10 @@ fn main() {
         }
         Some(found) => {
             println!("No confident fix.");
-            println!("Note: {}", found.explanation);
+            println!("Possible cause: {}", found.explanation);
             if !found.commands.is_empty() {
                 println!();
-                println!("Checks:");
+                println!("To check first (not a fix):");
                 for command in &found.commands {
                     print_checked(&safety, command);
                 }

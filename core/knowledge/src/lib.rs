@@ -1,8 +1,11 @@
 use regex::{Captures, Regex};
 use std::collections::{HashMap, HashSet};
 
+mod files;
 mod system;
+use files::FileIndex;
 pub use system::{Facts, FileState, PackageState};
+use std::sync::OnceLock;
 
 pub struct Diagnosis {
     pub rule: String,
@@ -20,6 +23,8 @@ pub struct Knowledge {
     sbin_commands: HashSet<String>,
     headers: HashMap<&'static str, &'static str>,
     modules: HashMap<&'static str, &'static str>,
+    data_folder: String,
+    files: OnceLock<FileIndex>,
 }
 
 const HEADERS: [(&str, &str); 26] = [
@@ -94,8 +99,15 @@ const VENDOR_KEYS: [(&str, &str, &str); 7] = [
     ("download.virtualbox.org", "virtualbox", "https://www.virtualbox.org/download/oracle_vbox_2016.asc"),
 ];
 
-// Packages that were renamed or replaced; the old names still appear in guides.
-const RENAMED: [(&str, &str); 11] = [
+const RENAMED: [(&str, &str); 19] = [
+    ("exfat-utils", "exfatprogs"),
+    ("linux", "linux-generic"),
+    ("android-tools-fastboot", "fastboot"),
+    ("android-tools-adb", "adb"),
+    ("python-numpy", "python3-numpy"),
+    ("netcat", "netcat-openbsd"),
+    ("qt5-default", "qtbase5-dev"),
+    ("libpng12-0", "libpng16-16t64"),
     ("bcm43xx-fwcutter", "b43-fwcutter"),
     ("libsapi", "libtss2-dev"),
     ("libsapi-dev", "libtss2-dev"),
@@ -107,6 +119,31 @@ const RENAMED: [(&str, &str); 11] = [
     ("mysql", "mysql-server"),
     ("ifconfig", "net-tools"),
     ("libncurses5-dev", "libncurses-dev"),
+];
+
+const COMMAND_NOT_FOUND: &str = r"(?m)(?:Command '([\w.+-]+)' not found|(?:bash|zsh|sh|sudo): (?:line \d+: )?([\w.+-]+): (?:command )?not found|^[^\s:]+: (?:line )?\d+: ([\w.+-]+): (?:command )?not found|(?:^|\s)([\w.+-]+): command not found(?:$|[^:])|zsh: command not found: ([\w.+-]+))";
+
+fn not_found_command(error: &str) -> Option<String> {
+    let caps = found(COMMAND_NOT_FOUND, error)?;
+    Some(caps.get(1).or(caps.get(2)).or(caps.get(3)).or(caps.get(4)).or(caps.get(5))?.as_str().to_string())
+}
+
+fn versioned_package(command: &str, package: &str) -> bool {
+    if command.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    found(r"\d\.\d|-\d+$|-\d+-|[a-z]\d+$", package).is_some() && !package.starts_with("x11")
+}
+
+const CMAKE_MODULES: [(&str, &str); 40] = [
+    ("zlib", "zlib1g-dev"), ("openssl", "libssl-dev"), ("png", "libpng-dev"), ("jpeg", "libjpeg-dev"), ("curl", "libcurl4-openssl-dev"),
+    ("boost", "libboost-all-dev"), ("bzip2", "libbz2-dev"), ("libxml2", "libxml2-dev"), ("sqlite3", "libsqlite3-dev"), ("freetype", "libfreetype-dev"),
+    ("pkgconfig", "pkg-config"), ("expat", "libexpat1-dev"), ("gtest", "libgtest-dev"), ("x11", "libx11-dev"), ("opengl", "libgl-dev"),
+    ("glut", "freeglut3-dev"), ("glew", "libglew-dev"), ("liblzma", "liblzma-dev"), ("curses", "libncurses-dev"), ("python3", "python3-dev"),
+    ("pythonlibs", "python3-dev"), ("pythoninterp", "python3"), ("gsl", "libgsl-dev"), ("lapack", "liblapack-dev"), ("blas", "libblas-dev"),
+    ("tiff", "libtiff-dev"), ("gif", "libgif-dev"), ("doxygen", "doxygen"), ("git", "git"), ("flex", "flex"),
+    ("bison", "bison"), ("libarchive", "libarchive-dev"), ("postgresql", "libpq-dev"), ("alsa", "libasound2-dev"), ("hdf5", "libhdf5-dev"),
+    ("cuda", "nvidia-cuda-toolkit"), ("protobuf", "libprotobuf-dev"), ("fontconfig", "libfontconfig-dev"), ("gettext", "gettext"), ("eigen3", "libeigen3-dev"),
 ];
 
 const BASH_ONLY: [&str; 8] = ["source", "[[", "function", "declare", "shopt", "pushd", "popd", "let"];
@@ -176,7 +213,68 @@ impl Knowledge {
             }
         }
         found.sort();
-        found.into_iter().take(3).map(|(_, _, package)| package).collect()
+        let close: Vec<String> = found.into_iter().take(3).map(|(_, _, package)| package).collect();
+        if !close.is_empty() {
+            return close;
+        }
+        for part in wanted.split('-') {
+            if part.len() >= 4 {
+                if let Some(package) = self.command_packages.get(part) {
+                    return vec![package.clone()];
+                }
+            }
+        }
+        let stem: String = wanted.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+        if stem.len() >= 4 && stem.len() < wanted.len() {
+            let mut started: Vec<&String> = self.packages.keys().filter(|p| p.starts_with(&format!("{}-", stem)) || **p == stem).collect();
+            started.sort_by_key(|p| (p.len(), p.to_string()));
+            return started.into_iter().take(3).cloned().collect();
+        }
+        Vec::new()
+    }
+
+    fn other_version(&self, name: &str) -> Option<(String, Vec<String>)> {
+        let caps = found(r"^(openjdk-|gcc-|g\+\+-|clang-|postgresql-|python3\.|php)(\d+(?:\.\d+)?)(-[a-z-]+)?$", name)?;
+        let prefix = caps[1].to_string();
+        let wanted: f64 = caps[2].parse().ok()?;
+        let suffix = caps.get(3).map(|m| m.as_str()).unwrap_or("").to_string();
+        let pattern = regex(&format!(r"^{}(\d+(?:\.\d+)?){}$", regex::escape(&prefix), regex::escape(&suffix)));
+        let mut versions: Vec<(f64, String)> = Vec::new();
+        for package in self.packages.keys() {
+            if let Some(found) = pattern.captures(package) {
+                if let Ok(number) = found[1].parse::<f64>() {
+                    versions.push((number, package.clone()));
+                }
+            }
+        }
+        if versions.is_empty() {
+            return None;
+        }
+        versions.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let nearest = versions.iter().find(|(number, _)| *number >= wanted).or(versions.last())?.1.clone();
+        Some((nearest, versions.into_iter().map(|(_, package)| package).collect()))
+    }
+
+    fn renamed_package(&self, name: &str) -> Option<String> {
+        let wanted = name.to_lowercase();
+        for (old, new) in RENAMED.iter() {
+            if wanted == *old && self.packages.contains_key(*new) {
+                return Some(new.to_string());
+            }
+        }
+        if let Some(language) = wanted.strip_prefix("language-support-") {
+            let modern = format!("language-pack-{}", language);
+            if self.packages.contains_key(&modern) {
+                return Some(modern);
+            }
+        }
+        if let Some(rest) = wanted.strip_prefix("python-") {
+            let modern = format!("python3-{}", rest);
+            if self.packages.contains_key(&modern) {
+                return Some(modern);
+            }
+        }
+        None
     }
 
     fn install_steps(&self, name: &str) -> Vec<String> {
@@ -208,6 +306,11 @@ impl Knowledge {
             let (name, component) = line.split_once('\t').unwrap_or((line, "universe"));
             packages.insert(name.to_string(), component.to_string());
         }
+        for (command, package) in command_packages.iter_mut() {
+            if !package.contains(command.as_str()) && packages.contains_key(command.as_str()) {
+                *package = command.clone();
+            }
+        }
         Ok(Knowledge {
             command_packages,
             packages,
@@ -215,7 +318,13 @@ impl Knowledge {
             sbin_commands: read_list(&format!("{}/sbin_commands.txt", data_folder)),
             headers: HEADERS.iter().cloned().collect(),
             modules: MODULES.iter().cloned().collect(),
+            data_folder: data_folder.to_string(),
+            files: OnceLock::new(),
         })
+    }
+
+    fn files(&self) -> &FileIndex {
+        self.files.get_or_init(|| FileIndex::load(&format!("{}/file_packages.tsv.gz", self.data_folder)))
     }
 
     fn library_package(&self, library: &str, version: &str) -> Option<String> {
@@ -237,7 +346,8 @@ impl Knowledge {
     pub fn diagnose(&self, error: &str) -> Option<Diagnosis> {
         let mut locale_hint = None;
         if let Some(caps) = found(r"cannot change locale \(([\w.@-]+)\)|Cannot set LC_\w+ to default locale", error) {
-            let locale = caps.get(1).map(|m| m.as_str().to_string()).unwrap_or("en_US.UTF-8".to_string());
+            let named = found(r#"(?m)^\s*(?:LC_ALL|LANG|LC_CTYPE)=\x22?([A-Za-z]{2,3}_[A-Za-z]{2}[\w.@-]*)"#, error).map(|c| c[1].to_string());
+            let locale = caps.get(1).map(|m| m.as_str().to_string()).or(named).unwrap_or("en_US.UTF-8".to_string());
             let commands = vec![format!("sudo locale-gen {}", locale), "sudo update-locale".to_string()];
             let rest = regex(r"(?i)(perl: )?warning: [^.]*?locale[^.]*|locale: [^:]+: No such file or directory|[^ ]*setlocale: [^:]+: cannot change locale \([^)]*\)(: No such file or directory)?|Setting locale failed\.?|Cannot set LC_\w+ to default locale(: No such file or directory)?").replace_all(error, " ");
             let other_error = regex(r"(?i)error|failed|unable|cannot|can't|not found|denied|E: |unmet|traceback|refused|no space").is_match(&rest);
@@ -333,6 +443,32 @@ impl Knowledge {
             );
         }
 
+        if let Some(caps) = found(r"Package ([\w.+-]+) is a virtual package provided by:\s*\n((?:[ \t]+[\w.+-]+[^\n]*\n?)+)", error) {
+            let mut providers: Vec<String> = Vec::new();
+            for line in caps[2].lines() {
+                if let Some(name) = line.split_whitespace().next() {
+                    if !name.contains(':') && !providers.iter().any(|p| p == name) {
+                        providers.push(name.to_string());
+                    }
+                }
+            }
+            if let Some(first) = providers.first() {
+                return diagnosis(
+                    "virtual-package",
+                    &format!("{} is not a real package; it is provided by {}. Install one of them.", &caps[1], providers.join(", ")),
+                    vec![format!("sudo apt install {}", first)],
+                );
+            }
+        }
+
+        if found(r"(?i)package '?wine32'? has no installation candidate|unable to locate package wine32\b", error).is_some() {
+            return diagnosis(
+                "wine32-needs-i386",
+                "wine32 is a 32-bit package, and 32-bit packages are not enabled on this system.",
+                vec!["sudo dpkg --add-architecture i386".to_string(), "sudo apt update".to_string(), "sudo apt install wine32".to_string()],
+            );
+        }
+
         if let Some(caps) = found(r"(?i)unable to locate package ([^\s'\x22]+)", error) {
             let name = caps[1].trim_end_matches(&['.', ','][..]).to_string();
             if self.packages.contains_key(&name) {
@@ -349,6 +485,16 @@ impl Knowledge {
             if name.contains(':') || name.ends_with(".gz") || name.ends_with(".deb") || name.ends_with(".log") || name.ends_with(".txt") {
                 return diagnosis("not-a-package-name", "This is a file name or version, not a package name.", vec![format!("apt search {}", name.split(':').last().unwrap_or(&name))]);
             }
+            if let Some(renamed) = self.renamed_package(&name) {
+                return diagnosis("package-renamed", &format!("{} was renamed; on Ubuntu 24.04 it is {}.", name, renamed), vec![format!("sudo apt install {}", renamed)]);
+            }
+            if let Some((other, versions)) = self.other_version(&name) {
+                return diagnosis(
+                    "version-not-in-release",
+                    &format!("Version {} is not in Ubuntu 24.04. Available versions: {}. {} is the nearest.", name, versions.join(", "), other),
+                    vec![format!("sudo apt install {}", other)],
+                );
+            }
             let similar = self.similar_packages(&name);
             if !similar.is_empty() {
                 return diagnosis("package-unknown", &format!("No package named {} exists in Ubuntu 24.04. Similar names: {}.", name, similar.join(", ")), vec![format!("apt show {}", similar[0])]);
@@ -358,6 +504,12 @@ impl Knowledge {
 
         if let Some(caps) = found(r"(?i)package '?([\w.+-]+)'? has no installation candidate", error) {
             let name = caps[1].to_string();
+            if let Some(caps) = found(r"(?s)However the following packages replace it:\s*\n\s*([\w.+-]+)", error) {
+                return diagnosis("package-replaced", &format!("{} is replaced by {}.", name, &caps[1]), vec![format!("sudo apt install {}", &caps[1])]);
+            }
+            if let Some(renamed) = self.renamed_package(&name) {
+                return diagnosis("package-renamed", &format!("{} was renamed; on Ubuntu 24.04 it is {}.", name, renamed), vec![format!("sudo apt install {}", renamed)]);
+            }
             if self.packages.contains_key(&name) {
                 if self.packages.get(&name).map(|c| c == "main").unwrap_or(false) {
                     return hint(
@@ -398,8 +550,77 @@ impl Knowledge {
             return diagnosis("script-not-executable", "The file is not marked as executable.", vec![format!("chmod +x {}", &caps[1])]);
         }
 
-        if let Some(caps) = found(r"(?:Command '([\w.+-]+)' not found|(?:bash|zsh|sh|sudo): (?:line \d+: )?([\w.+-]+): (?:command )?not found|^([\w.+-]+): command not found(?:$|[^:])|zsh: command not found: ([\w.+-]+))", error) {
-            let command = caps.get(1).or(caps.get(2)).or(caps.get(3)).or(caps.get(4)).unwrap().as_str();
+        if found(r"(?m)(?:^|: )@(?:reboot|yearly|annually|monthly|weekly|daily|midnight|hourly): command not found", error).is_some() {
+            return diagnosis(
+                "crontab-line",
+                "This is a line for the crontab (the list of scheduled jobs), not a command to type. Add it with crontab -e.",
+                vec!["crontab -e".to_string()],
+            );
+        }
+
+        if let Some(caps) = found(r"error in /etc/sudo\.conf, line (\d+)", error) {
+            return diagnosis(
+                "sudo-conf-broken",
+                &format!("Line {} of /etc/sudo.conf loads a sudo plugin that is missing, so sudo cannot start. pkexec still works; it can comment out that line.", &caps[1]),
+                vec![format!("pkexec sed -i '{}s/^/# /' /etc/sudo.conf", &caps[1])],
+            );
+        }
+
+        if let Some(caps) = found(r"The value '([\w.+-]+)' is invalid for APT::Default-Release", error) {
+            return hint(
+                "release-not-in-sources",
+                &format!("{} is not a release in your package sources (it may be another Ubuntu version or a Debian release). Leave out -t {} and install the package from your own release.", &caps[1], &caps[1]),
+                vec!["sudo apt install <package>".to_string()],
+            );
+        }
+
+        if let Some(caps) = found(r"dependency problems prevent configuration of ([\w.+-]+)", error) {
+            return diagnosis(
+                "deb-missing-dependencies",
+                &format!("{} needs packages that are not installed; apt can install them and finish the setup.", &caps[1]),
+                vec!["sudo apt -f install".to_string()],
+            );
+        }
+
+        if let Some(caps) = found(r"Call to undefined function ([a-z0-9]+)_\w*\(", error) {
+            const PHP_FUNCTIONS: [(&str, &str); 14] = [
+                ("pg", "php-pgsql"), ("mysqli", "php-mysql"), ("mysql", "php-mysql"), ("curl", "php-curl"), ("mb", "php-mbstring"),
+                ("imagecreatefromjpeg", "php-gd"), ("imagecreatetruecolor", "php-gd"), ("simplexml", "php-xml"), ("zip", "php-zip"),
+                ("bcadd", "php-bcmath"), ("gmp", "php-gmp"), ("ldap", "php-ldap"), ("sqlite", "php-sqlite3"), ("intl", "php-intl"),
+            ];
+            let prefix = caps[1].to_string();
+            if let Some((_, package)) = PHP_FUNCTIONS.iter().find(|(name, _)| *name == prefix) {
+                return diagnosis(
+                    "php-extension-missing",
+                    &format!("The function comes from a PHP extension that is not installed: {}.", package),
+                    vec![format!("sudo apt install {}", package), "<restart your web server if PHP runs in one>".to_string()],
+                );
+            }
+        }
+
+        if let Some(caps) = found(r"(?:/usr/bin/env|env): [‘'`\x22]?([\w+-]+)[’'`\x22]?: No such file or directory|#!\s*/usr/bin/([\w+-]+): bad interpreter|^[^\n:]*: /usr/bin/([\w+-]+): bad interpreter: No such file", error) {
+            let interpreter = caps.get(1).or(caps.get(2)).or(caps.get(3)).unwrap().as_str();
+            if let Some(package) = self.command_packages.get(interpreter) {
+                return diagnosis(
+                    "script-interpreter-missing",
+                    &format!("The script's first line asks for {}, which is not installed; it comes from the package {}.", interpreter, package),
+                    vec![format!("sudo apt install {}", package)],
+                );
+            }
+        }
+
+        if let Some(caps) = found(r"make(?:\[\d+\])?: ([\w+.-]+): (?:No such file or directory|Command not found)", error) {
+            let tool = caps[1].to_string();
+            if ["gcc", "g++", "cc", "c++", "make"].contains(&tool.as_str()) {
+                return diagnosis("build-tools-missing", "The compiler is not installed; build-essential installs gcc, g++ and make.", vec!["sudo apt install build-essential".to_string()]);
+            }
+            if let Some(package) = self.command_packages.get(&tool) {
+                return diagnosis("command-not-installed", &format!("{} is provided by the package {}.", tool, package), vec![format!("sudo apt install {}", package)]);
+            }
+        }
+
+        if let Some(command) = not_found_command(error) {
+            let command = command.as_str();
             if ["apt", "apt-get", "apt-cache", "dpkg", "aptitude"].contains(&command) {
                 return hint(
                     "not-debian",
@@ -411,8 +632,7 @@ impl Knowledge {
                 return diagnosis("bash-script-run-with-sh", "The script uses Bash features but was run with sh.", vec!["bash <script>".to_string()]);
             }
             if let Some(package) = self.command_packages.get(command) {
-                let versioned = package.chars().any(|c| c.is_ascii_digit()) && !command.chars().any(|c| c.is_ascii_digit());
-                if versioned {
+                if versioned_package(command, package) {
                     return None;
                 }
                 let through_sudo = error.contains(&format!("sudo: {}: command not found", command));
@@ -439,7 +659,8 @@ impl Knowledge {
 
         if let Some(caps) = found(r"error while loading shared libraries: (lib[\w+.-]+?\.so)(?:\.([\d.]+))?: cannot open shared object", error) {
             let version = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            if let Some(package) = self.library_package(&caps[1], version) {
+            let file = if version.is_empty() { caps[1].to_string() } else { format!("{}.{}", &caps[1], version) };
+            if let Some(package) = self.files().library(&file).or_else(|| self.library_package(&caps[1], version)) {
                 if self.base_packages.contains(&package) {
                     let mut result = diagnosis(
                         "library-32-bit",
@@ -462,6 +683,9 @@ impl Knowledge {
             if let Some(package) = self.headers.get(full.as_str()).or(self.headers.get(header.as_str())) {
                 return diagnosis("missing-header", &format!("{} comes from the package {}.", full, package), vec![format!("sudo apt install {}", package)]);
             }
+            if let Some(package) = self.files().header(&full) {
+                return diagnosis("missing-header", &format!("{} comes from the package {}.", full, package), vec![format!("sudo apt install {}", package)]);
+            }
             let stem = header.trim_end_matches(".h").to_lowercase();
             for candidate in [format!("lib{}-dev", stem), format!("{}-dev", stem)] {
                 if self.packages.contains_key(&candidate) {
@@ -474,6 +698,75 @@ impl Knowledge {
                     return diagnosis("missing-header", &explanation, commands);
                 }
             }
+        }
+
+        if let Some(caps) = found(r"Package '?([\w.+-]+)'?,? (?:was not found in the pkg-config search path|required by '[^']*', not found)|No package '([\w.+-]+)' found|(?m)^(?:ERROR: )?([\w.+-]+) (?:>= [\d.]+ )?not found using pkg-config", error) {
+            let name = caps.get(1).or(caps.get(2)).or(caps.get(3)).unwrap().as_str().to_string();
+            if let Some(package) = self.files().pkgconfig(&name) {
+                return diagnosis("pkgconfig-missing", &format!("The build needs {} (found through pkg-config), which comes from the package {}.", name, package), vec![format!("sudo apt install {}", package)]);
+            }
+        }
+
+        if let Some(caps) = found(r"Could NOT find ([\w+-]+)|(?m)^\s*([A-Za-z][\w+-]*) \(missing: [A-Z_ ]+\)|Could not find a package configuration file provided by \x22([\w+-]+)\x22|By not providing \x22Find([\w+-]+)\.cmake\x22", error) {
+            let name = caps.get(1).or(caps.get(2)).or(caps.get(3)).or(caps.get(4)).unwrap().as_str().to_string();
+            let lower = name.to_lowercase();
+            let package = CMAKE_MODULES.iter().find(|(module, _)| *module == lower).map(|(_, package)| package.to_string()).or_else(|| self.files().cmake(&name));
+            if let Some(package) = package {
+                return diagnosis("cmake-package-missing", &format!("CMake cannot find {}; it comes from the package {}. Delete the build folder's CMakeCache.txt before running cmake again.", name, package), vec![format!("sudo apt install {}", package), "rm -f CMakeCache.txt".to_string()]);
+            }
+        }
+
+        if let Some(caps) = found(r"Offending (?:\w+ )?key (?:for IP )?in ([^\s:]+):(\d+)", error) {
+            let host = found(r"Host key for ([^\s]+) has changed|(?:ECDSA|RSA|ED25519|DSA) host key for ([^\s]+) has changed", error).map(|c| c.get(1).or(c.get(2)).unwrap().as_str().trim_matches(&['\x27', '"'][..]).to_string());
+            let command = match host {
+                Some(host) => format!("ssh-keygen -f \x22{}\x22 -R \x22{}\x22", &caps[1], host),
+                None => format!("sed -i '{}d' {}", &caps[2], &caps[1]),
+            };
+            return diagnosis(
+                "ssh-host-key-changed",
+                "The server's identity key changed since your last connection, usually because it was reinstalled. If you expected that, delete the old key; if not, someone may be intercepting the connection.",
+                vec![command],
+            );
+        }
+
+        if found(r"no default secret key|signing failed: No secret key|clear-?sign failed: No secret key", error).is_some() {
+            return diagnosis("gpg-no-key", "You have no GPG key to sign with yet. Create one first, then sign again.", vec!["gpg --full-generate-key".to_string()]);
+        }
+
+        if let Some(caps) = found(r"Unable to parse package file (/var/lib/dpkg/status)|parsing file '(/var/lib/dpkg/status)' near line", error) {
+            let _ = caps;
+            return diagnosis(
+                "dpkg-status-corrupt",
+                "dpkg's list of installed packages is damaged. Restore the copy dpkg saved before its last change.",
+                vec!["sudo cp /var/lib/dpkg/status /var/lib/dpkg/status.broken".to_string(), "sudo cp /var/lib/dpkg/status-old /var/lib/dpkg/status".to_string(), "sudo apt update".to_string()],
+            );
+        }
+
+        if let Some(caps) = found(r"cannot create directory [‘'`\x22]?([^’'`\x22\n]+)[’'`\x22]?: File exists", error) {
+            let name = caps[1].to_string();
+            let hidden = name.rsplit('/').next().map(|n| n.starts_with('.')).unwrap_or(false);
+            let extra = if hidden { " Its name starts with a dot, so it is hidden: ls shows it only with -a." } else { "" };
+            return diagnosis("already-exists", &format!("{} already exists, so there is nothing to create.{}", name, extra), vec![format!("ls -la {}", name)]);
+        }
+
+        if let Some(caps) = found(r"cannot operate on dangling symlink [‘'`\x22]?([^’'`\x22\n]+)", error) {
+            return hint("dangling-symlink", &format!("{} is a link to a file that no longer exists. Point it at the right file, or delete the link.", &caps[1]), vec![format!("ls -l {}", &caps[1])]);
+        }
+
+        if let Some(caps) = found(r"umount: ([^\s:]+): (?:target is busy|device is busy)", error) {
+            return hint("umount-busy", &format!("A program is still using {} (an open file, or a terminal whose current folder is inside it). Close it, then unmount again.", &caps[1]), vec![format!("sudo fuser -vm {}", &caps[1])]);
+        }
+
+        if let Some(caps) = found(r"cannot create ([^\s:]+/): Is a directory", error) {
+            return hint("redirect-to-folder", &format!("{} is a folder; give a file name after > instead.", &caps[1]), vec![format!("<your command> > {}<file name>", &caps[1])]);
+        }
+
+        if found(r"(?:bash|sh): (?:line \d+: )?activate: No such file or directory", error).is_some() {
+            return diagnosis("conda-activate", "Newer conda versions activate environments with conda activate, not source activate.", vec!["conda activate <environment>".to_string()]);
+        }
+
+        if let Some(caps) = found(r"fatal: destination path '([^']+)' already exists and is not an empty directory", error) {
+            return hint("clone-folder-exists", &format!("The folder {} already exists. If it is an earlier clone, update it with git pull inside it; otherwise clone into a new name.", &caps[1]), vec![format!("git clone <url> {}-new", &caps[1])]);
         }
 
         if found(r"cannot find -l(?:cv|cvaux|highgui|cxcore|ml)\b", error).is_some() {
@@ -489,7 +782,7 @@ impl Knowledge {
             if library == "gcc" || library == "gcc_s" || library == "stdc++" {
                 return diagnosis("missing-multilib", "32-bit build libraries are missing.", vec!["sudo apt install gcc-multilib g++-multilib".to_string()]);
             }
-            let package = format!("lib{}-dev", library);
+            let package = format!("lib{}-dev", library.to_lowercase());
             if self.packages.contains_key(&package) {
                 return diagnosis("missing-dev-library", &format!("The linker needs the package {}.", package), vec![format!("sudo apt install {}", package)]);
             }
@@ -660,7 +953,7 @@ mod tests {
         packages.insert("wine".to_string(), "universe".to_string());
         let base_packages = ["nano", "fdisk"].iter().map(|p| p.to_string()).collect();
         let sbin_commands = ["fdisk"].iter().map(|p| p.to_string()).collect();
-        Knowledge { command_packages, packages, base_packages, sbin_commands, headers: HEADERS.iter().cloned().collect(), modules: MODULES.iter().cloned().collect() }
+        Knowledge { command_packages, packages, base_packages, sbin_commands, headers: HEADERS.iter().cloned().collect(), modules: MODULES.iter().cloned().collect(), data_folder: "/nonexistent".to_string(), files: OnceLock::new() }
     }
 
     fn rule(error: &str) -> String {
@@ -712,5 +1005,45 @@ mod tests {
         assert_eq!(d.commands, vec!["sudo apt install vlc"]);
         let d = knowledge().diagnose("W: GPG error: NO_PUBKEY 7ea0a9c3f273fcd8").unwrap();
         assert!(d.commands[0].ends_with("7EA0A9C3F273FCD8"));
+    }
+
+    #[test]
+    fn new_static_rules() {
+        let mut k = knowledge();
+        k.command_packages.insert("node".to_string(), "nodejs".to_string());
+        k.command_packages.insert("zramswap".to_string(), "zram-tools".to_string());
+        for p in ["python3-tabulate", "libgl-dev", "php-pgsql", "build-essential", "zram-tools", "mingw-w64", "gawk"] {
+            k.packages.insert(p.to_string(), "main".to_string());
+        }
+        let rule = |e: &str| k.diagnose(e).map(|d| (d.rule, d.commands.join(" ; "))).unwrap_or(("none".to_string(), String::new()));
+        assert_eq!(rule("bash: line 1: @reboot: command not found").0, "crontab-line");
+        assert_eq!(rule("/usr/bin/env: \u{2018}node\u{2019}: No such file or directory").1, "sudo apt install nodejs");
+        assert_eq!(rule("E: Unable to locate package python-tabulate").1, "sudo apt install python3-tabulate");
+        assert_eq!(rule("/usr/bin/ld: cannot find -lGL: No such file or directory").1, "sudo apt install libgl-dev");
+        assert_eq!(rule("make: gcc: No such file or directory").1, "sudo apt install build-essential");
+        assert_eq!(rule("PHP Fatal error:  Uncaught Error: Call to undefined function pg_escape_string() in x").0, "php-extension-missing");
+        assert_eq!(rule("dpkg: dependency problems prevent configuration of demo-tool:\nErrors were encountered while processing:").1, "sudo apt -f install");
+        assert_eq!(rule("Package awk is a virtual package provided by:\n  gawk 1:5.2.1\n  mawk 1.3.4\n\nE: Package 'awk' has no installation candidate").1, "sudo apt install gawk");
+        assert_eq!(rule("Package awk is a virtual package provided by:\n  gawk:i386 1:5.2.1\n  gawk 1:5.2.1\n  mawk 1.3.4\n\nE: Package 'awk' has no installation candidate").1, "sudo apt install gawk");
+        assert_eq!(rule("E: Package 'wine32' has no installation candidate").0, "wine32-needs-i386");
+        assert_eq!(rule("sudo: error in /etc/sudo.conf, line 132 while loading plugin").1, "pkexec sed -i '132s/^/# /' /etc/sudo.conf");
+        assert!(rule("E: Unable to locate package zramswap-enabler").0 == "package-unknown");
+        assert!(k.diagnose("E: Unable to locate package mingw32").unwrap().explanation.contains("mingw-w64"));
+        let locale = k.diagnose("LC_ALL=zh_CN.UTF-8\nlocale: Cannot set LC_CTYPE to default locale: No such file or directory").unwrap();
+        assert!(locale.commands[0].contains("zh_CN.UTF-8"));
+    }
+
+    #[test]
+    fn newer_static_rules() {
+        assert_eq!(rule("Offending ECDSA key in /home/u/.ssh/known_hosts:3\nHost key for 10.0.0.2 has changed and you have requested strict checking."), "ssh-host-key-changed");
+        assert_eq!(rule("-- Could NOT find ZLIB (missing: ZLIB_LIBRARY ZLIB_INCLUDE_DIR)"), "cmake-package-missing");
+        assert_eq!(rule("gpg: no default secret key: No secret key"), "gpg-no-key");
+        assert_eq!(rule("mkdir: cannot create directory ‘.ssh’: File exists"), "already-exists");
+        assert_eq!(rule("E: Unable to parse package file /var/lib/dpkg/status (1)"), "dpkg-status-corrupt");
+        assert_eq!(rule("umount: /mnt/usb: target is busy."), "umount-busy");
+        assert!(versioned_package("python", "python3.12"));
+        assert!(!versioned_package("xsetroot", "x11-xserver-utils"));
+        assert_eq!(not_found_command("/tmp/xs: line 2: xsetroot: command not found").as_deref(), Some("xsetroot"));
+        assert_eq!(not_found_command("/tmp/Xvnc-session: 2: vncconfig: not found").as_deref(), Some("vncconfig"));
     }
 }
