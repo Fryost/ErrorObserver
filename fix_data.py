@@ -62,7 +62,7 @@ def main():
 		if not commands:
 			skipped_commands += 1
 			continue
-		rows.append({"key": key, "split": split_of(key), "input": model_input(row["error"]), "target": "\n".join(commands)})
+		rows.append({"key": key, "split": split_of(key), "source": str(row["source"]), "input": model_input(row["error"]), "target": "\n".join(commands)})
 	table = pd.DataFrame(rows)
 	table.to_csv(OUTPUT, index=False)
 	print("Pairs:", len(table), dict(table["split"].value_counts()))
