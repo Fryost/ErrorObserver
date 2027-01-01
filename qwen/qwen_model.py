@@ -25,16 +25,20 @@ import staging
 BASE_MODEL = "Qwen/Qwen3.5-0.8B"
 ANSWER = "\nAnswer:\n"
 SETTINGS = "qwen_task.json"
-LIMITS = {"bash": (512, 128), "fix": (256, 128)}
+LIMITS = {"bash": (512, 128), "fix": (320, 128)}
 ANCHORED_ANSWER = " <|answer|>\n"
 
 _uses_anchors = False
 
 
-def prompt_text(prompt):
+def prompt_ids(tokenizer, prompt, max_input):
 	if _uses_anchors:
-		return staging.with_anchors(prompt) + ANCHORED_ANSWER
-	return str(prompt) + ANSWER
+		body, ending = staging.with_anchors(prompt), ANCHORED_ANSWER
+	else:
+		body, ending = str(prompt), ANSWER
+	ending_ids = tokenizer(ending, add_special_tokens=False)["input_ids"]
+	body_ids = tokenizer(body, add_special_tokens=False, truncation=True, max_length=max_input - len(ending_ids))["input_ids"]
+	return body_ids + ending_ids
 
 
 def device():
@@ -71,10 +75,10 @@ def encode(tokenizer, rows, task):
 	sequences = []
 	labels = []
 	for prompt, answer in rows:
-		prompt_ids = tokenizer(prompt_text(prompt), add_special_tokens=False, truncation=True, max_length=max_input)["input_ids"]
+		start_ids = prompt_ids(tokenizer, prompt, max_input)
 		answer_ids = tokenizer(answer, add_special_tokens=False, truncation=True, max_length=max_answer)["input_ids"] + [tokenizer.eos_token_id]
-		sequences.append(prompt_ids + answer_ids)
-		labels.append([-100] * len(prompt_ids) + answer_ids)
+		sequences.append(start_ids + answer_ids)
+		labels.append([-100] * len(start_ids) + answer_ids)
 	width = max(len(sequence) for sequence in sequences)
 	pad = tokenizer.pad_token_id
 	ids = torch.full((len(rows), width), pad, dtype=torch.long)
@@ -245,9 +249,14 @@ def train(task, training, validation, arguments, make_rows, plan=None, own_valid
 
 def generate(model, tokenizer, target, prompts, count, task):
 	max_input, max_answer = LIMITS[task]
-	tokenizer.padding_side = "left"
-	texts = [prompt_text(prompt) for prompt in prompts]
-	inputs = tokenizer(texts, add_special_tokens=False, truncation=True, max_length=max_input, padding=True, return_tensors="pt").to(target)
+	rows = [prompt_ids(tokenizer, prompt, max_input) for prompt in prompts]
+	width = max(len(row) for row in rows)
+	ids = torch.full((len(rows), width), tokenizer.pad_token_id, dtype=torch.long)
+	mask = torch.zeros((len(rows), width), dtype=torch.long)
+	for number, row in enumerate(rows):
+		ids[number, width - len(row):] = torch.tensor(row)
+		mask[number, width - len(row):] = 1
+	inputs = {"input_ids": ids.to(target), "attention_mask": mask.to(target)}
 	with torch.no_grad():
 		outputs = model.generate(
 			**inputs,

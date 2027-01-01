@@ -49,6 +49,33 @@ pub trait Facts {
     fn library_locations(&self, _name: &str) -> Vec<String> {
         Vec::new()
     }
+    fn first_bytes(&self, _path: &str, _count: usize) -> Vec<u8> {
+        Vec::new()
+    }
+    fn mount_options(&self, _path: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn file_owner(&self, _path: &str) -> Option<String> {
+        None
+    }
+    fn file_group(&self, _path: &str) -> Option<String> {
+        None
+    }
+    fn my_groups(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn home(&self) -> Option<String> {
+        None
+    }
+    fn held_packages(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn foreign_architectures(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn unfinished_packages(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub fn enable_component(component: &str, deb822: Option<String>) -> String {
@@ -59,6 +86,34 @@ pub fn enable_component(component: &str, deb822: Option<String>) -> String {
 }
 
 const STALE_DAYS: u64 = 7;
+
+fn closest_name(wanted: &str, names: &[String]) -> Option<String> {
+    let lower = wanted.to_lowercase();
+    let same: Vec<&String> = names.iter().filter(|n| n.to_lowercase() == lower && n.as_str() != wanted).collect();
+    if same.len() == 1 {
+        return Some(same[0].clone());
+    }
+    let limit = match wanted.chars().count() {
+        0..=2 => return None,
+        3 | 4 => 1,
+        _ => 2,
+    };
+    let mut close: Vec<(usize, &String)> = names.iter().map(|n| (super::edit_distance(&n.to_lowercase(), &lower), n)).filter(|(d, _)| *d > 0 && *d <= limit).collect();
+    close.sort();
+    match close.as_slice() {
+        [(_, name)] => Some((*name).clone()),
+        [(first, name), (second, _), ..] if first < second => Some((*name).clone()),
+        _ => None,
+    }
+}
+
+fn existing_display(existing: &str, part: &str) -> String {
+    match existing {
+        "." => part.to_string(),
+        "/" => format!("/{}", part),
+        _ => format!("{}/{}", existing, part),
+    }
+}
 
 fn path_of(command: &str) -> String {
     match command.rsplit_once('/') {
@@ -374,6 +429,344 @@ impl Knowledge {
         None
     }
 
+    fn expand(&self, path: &str, facts: &dyn Facts) -> String {
+        match (path.strip_prefix("~/"), facts.home()) {
+            (Some(rest), Some(home)) => format!("{}/{}", home, rest),
+            _ => path.to_string(),
+        }
+    }
+
+    fn inspect_program(&self, path: &str, facts: &dyn Facts) -> Option<Diagnosis> {
+        let head = facts.first_bytes(path, 256);
+        if head.starts_with(b"#!") {
+            let end = head.iter().position(|b| *b == b'\n').unwrap_or(head.len());
+            let line = &head[2..end];
+            if line.last() == Some(&b'\r') {
+                return diagnosis(
+                    "windows-line-endings",
+                    &format!("{} was saved with Windows line endings, so the system looks for an interpreter whose name ends in an invisible \\r. Remove the \\r characters.", path),
+                    vec![format!("sed -i 's/\\r$//' {}", path)],
+                );
+            }
+            let text = String::from_utf8_lossy(line).to_string();
+            let interpreter = text.split_whitespace().next()?.to_string();
+            if interpreter.ends_with("/env") || facts.file(&interpreter).exists {
+                return None;
+            }
+            let name = interpreter.rsplit('/').next().unwrap_or("").to_string();
+            if name == "python" && facts.command_location("python3").is_some() {
+                return diagnosis(
+                    "script-interpreter-missing",
+                    &format!("{} asks for {}, which does not exist: Ubuntu names it python3. The package python-is-python3 adds the name python.", path, interpreter),
+                    vec!["sudo apt install python-is-python3".to_string()],
+                );
+            }
+            if let Some(location) = facts.command_location(&name) {
+                return diagnosis(
+                    "script-interpreter-path",
+                    &format!("{} asks for {}, but that program is installed as {}. Change the script's first line.", path, interpreter, location),
+                    vec![format!("sed -i '1s|{}|{}|' {}", interpreter, location, path)],
+                );
+            }
+            if ["/usr/bin", "/bin"].contains(&path_of(&interpreter).as_str()) {
+                if let Some(package) = self.command_packages.get(&name) {
+                    return diagnosis("script-interpreter-missing", &format!("{} needs {}, which is not installed; it comes from the package {}.", path, interpreter, package), vec![format!("sudo apt install {}", package)]);
+                }
+            }
+            return None;
+        }
+        if head.len() > 4 && &head[0..4] == b"\x7fELF" && head[4] == 1 {
+            let mut steps = Vec::new();
+            if !facts.foreign_architectures().iter().any(|a| a == "i386") {
+                steps.push("sudo dpkg --add-architecture i386".to_string());
+                steps.push("sudo apt update".to_string());
+            }
+            steps.push("sudo apt install libc6:i386".to_string());
+            return diagnosis(
+                "program-32-bit",
+                &format!("{} is a 32-bit program. This 64-bit system cannot start it until the 32-bit base libraries are installed.", path),
+                steps,
+            );
+        }
+        None
+    }
+
+    fn find_below(&self, name: &str, facts: &dyn Facts) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut folders = vec![".".to_string()];
+        for _ in 0..2 {
+            let mut next = Vec::new();
+            for folder in &folders {
+                for entry in facts.list_dir(folder).into_iter().take(200) {
+                    if entry.starts_with('.') {
+                        continue;
+                    }
+                    let path = if folder == "." { entry.clone() } else { format!("{}/{}", folder, entry) };
+                    if facts.file(&path).is_dir {
+                        if facts.file(&format!("{}/{}", path, name)).exists {
+                            found.push(path.clone());
+                        }
+                        next.push(path);
+                    }
+                }
+            }
+            folders = next;
+        }
+        found
+    }
+
+    fn missing_path(&self, shown: &str, creating: bool, making_folder: bool, facts: &dyn Facts) -> Option<Diagnosis> {
+        let path = self.expand(shown.trim_end_matches('/'), facts);
+        let remote = shown.contains('@') || shown.split('/').next().map(|first| first.contains(':')).unwrap_or(false);
+        if path.is_empty() || remote || path.contains('*') || facts.file(&path).exists {
+            return None;
+        }
+        if let Some(rest) = path.strip_prefix('/') {
+            let first = rest.split('/').next().unwrap_or("");
+            if !first.is_empty() && !facts.file(&format!("/{}", first)).exists {
+                let mut places = Vec::new();
+                if let Some(home) = facts.home() {
+                    places.push((format!("{}/{}", home, rest), format!("~/{}", rest)));
+                }
+                places.push((rest.to_string(), rest.to_string()));
+                for (full, display) in places {
+                    if facts.file(&full).exists {
+                        return diagnosis(
+                            "extra-leading-slash",
+                            &format!("{} starts with /, so it is looked up at the top of the file system, where there is no {}. You mean {}.", shown, first, display),
+                            vec![format!("<your command with {}>", display)],
+                        );
+                    }
+                }
+            }
+        }
+        let absolute = path.starts_with('/');
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        let mut existing = if absolute { "/".to_string() } else { ".".to_string() };
+        for (index, part) in parts.iter().enumerate() {
+            let next = if existing == "/" { format!("/{}", part) } else if existing == "." { part.to_string() } else { format!("{}/{}", existing, part) };
+            if facts.file(&next).exists {
+                existing = next;
+                continue;
+            }
+            if *part == ".." {
+                return None;
+            }
+            let last = index + 1 == parts.len();
+            let names = facts.list_dir(&existing);
+            if let Some(close) = closest_name(part, &names) {
+                let mut fixed: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+                fixed[index] = close.clone();
+                let mut corrected = fixed.join("/");
+                if absolute {
+                    corrected = format!("/{}", corrected);
+                }
+                if last || facts.file(&corrected).exists || creating {
+                    let place = if existing == "." { "this folder".to_string() } else { existing.clone() };
+                    return diagnosis(
+                        "path-typo",
+                        &format!("There is no {} in {}; the closest name there is {}.", part, place, close),
+                        vec![format!("<your command with {}>", corrected)],
+                    );
+                }
+            }
+            if creating && !last {
+                let target = path_of(shown.trim_end_matches('/'));
+                if making_folder {
+                    return diagnosis("missing-folder", &format!("The folder {} does not exist yet; mkdir creates only the last folder unless you add -p.", existing_display(&existing, part)), vec![format!("mkdir -p {}", shown)]);
+                }
+                return diagnosis(
+                    "missing-folder",
+                    &format!("The folder {} does not exist, so nothing can be created inside it. Create it first.", existing_display(&existing, part)),
+                    vec![format!("mkdir -p {}", target), "<your command>".to_string()],
+                );
+            }
+            return None;
+        }
+        None
+    }
+
+    fn paths_on_system(&self, error: &str, facts: &dyn Facts) -> Option<Diagnosis> {
+        if let Some(caps) = found(r"(?m)(?:^|\s)-?(?:bash|sh|zsh|dash): (?:line \d+: )?([^\s:]+): ([^\n:]+): bad interpreter", error) {
+            let script = self.expand(&caps[1], facts);
+            if facts.file(&script).exists {
+                if let Some(found) = self.inspect_program(&script, facts) {
+                    return Some(found);
+                }
+            }
+        }
+        if let Some(caps) = found(r"(?m)(?:^|\s)-?(?:bash|sh|zsh|dash): (?:line \d+: )?((?:\.{1,2}/|/|~/)[^\s:]+): (?:No such file or directory|cannot execute: required file not found)", error) {
+            let program = self.expand(&caps[1], facts);
+            let state = facts.file(&program);
+            if state.exists && !state.is_dir {
+                return self.inspect_program(&program, facts);
+            }
+            if !state.exists {
+                let name = program.rsplit('/').next().unwrap_or("").to_string();
+                if program.starts_with("./") && !name.is_empty() {
+                    let places = self.find_below(&name, facts);
+                    if places.len() == 1 {
+                        return diagnosis(
+                            "file-in-other-folder",
+                            &format!("{} is not in this folder; it is in the subfolder {}.", name, places[0]),
+                            vec![format!("cd {}", places[0]), format!("./{}", name)],
+                        );
+                    }
+                }
+                return self.missing_path(&caps[1], false, false, facts);
+            }
+        }
+        if let Some(caps) = found(r"(?m)(?:^|\s)-?(?:bash|sh|zsh|dash): (?:line \d+: )?cd: ([^\n]+?): No such file or directory", error) {
+            return self.missing_path(&caps[1], false, false, facts);
+        }
+        if let Some(caps) = found(r"mkdir: cannot create directory [‘'`\x22]([^’'`\x22\n]+)[’'`\x22]: No such file or directory", error) {
+            return self.missing_path(&caps[1], true, true, facts);
+        }
+        if let Some(caps) = found(r"(?:cannot create regular file|cannot touch|cannot move [^\n]*? to|cannot create symbolic link) [‘'`\x22]([^’'`\x22\n]+)[’'`\x22]: No such file or directory", error) {
+            return self.missing_path(&caps[1], true, false, facts);
+        }
+        if let Some(caps) = found(r"(?:cannot access|cannot stat|cannot open|failed to open|No such file or directory:) [‘'`\x22]([^’'`\x22\n]+)[’'`\x22]|(?m)^[\w.+-]+: ([^\s:‘'`\x22][^\n:]*?): No such file or directory", error) {
+            let shown = caps.get(1).or(caps.get(2)).unwrap().as_str().to_string();
+            return self.missing_path(&shown, false, false, facts);
+        }
+        None
+    }
+
+    fn access_on_system(&self, error: &str, facts: &dyn Facts) -> Option<Diagnosis> {
+        if facts.is_root() || found(r"(?i)permission denied|EACCES", error).is_none() {
+            return None;
+        }
+        if let Some(caps) = found(r"unix://(/[^\s:]+\.sock)", error) {
+            if let Some(found) = self.group_needed(&caps[1], facts) {
+                return Some(found);
+            }
+        }
+        let mut paths: Vec<String> = Vec::new();
+        for caps in regex(r"[‘'`\x22]?((?:/|~/)[^\s:‘'`\x22’()]+)[’'`\x22]?:? \(?(?:13: )?Permission denied|Permission denied: [‘'`\x22]((?:/|~/)[^’'`\x22\n]+)[’'`\x22]").captures_iter(error) {
+            let path = caps.get(1).or(caps.get(2)).unwrap().as_str().to_string();
+            let path = self.expand(&path, facts);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        for path in &paths {
+            if path.starts_with("/dev/") {
+                if let Some(found) = self.group_needed(path, facts) {
+                    return Some(found);
+                }
+            }
+        }
+        if let Some(home) = facts.home() {
+            for path in &paths {
+                let Some(rest) = path.strip_prefix(&format!("{}/", home)) else { continue };
+                let mut current = home.clone();
+                for part in rest.split('/').filter(|p| !p.is_empty()) {
+                    current = format!("{}/{}", current, part);
+                    if !facts.file(&current).exists {
+                        break;
+                    }
+                    if facts.file_owner(&current).as_deref() == Some("root") {
+                        return diagnosis(
+                            "root-owned-in-home",
+                            &format!("{} is in your home folder but belongs to root, usually because a program was once started with sudo. Make it yours again.", current),
+                            vec![format!("sudo chown -R $USER:$USER {}", current)],
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(caps) = found(r"(?m)(?:^|\s)-?(?:bash|sh|zsh|dash): (?:line \d+: )?((?:\.{1,2}/|/)[^\s:]+): Permission denied", error) {
+            let program = caps[1].to_string();
+            let state = facts.file(&program);
+            let executable = facts.mode(&program).map(|m| m & 0o111 != 0).unwrap_or(false);
+            if state.exists && !state.is_dir && executable && facts.mount_options(&program).iter().any(|o| o == "noexec") {
+                let name = program.rsplit('/').next().unwrap_or("").to_string();
+                let step = if facts.first_bytes(&program, 2) == b"#!" { format!("bash {}", program) } else { format!("cp {} ~/ && ~/{}", program, name) };
+                return diagnosis(
+                    "noexec-mount",
+                    &format!("{} is on a drive mounted with the noexec option, which forbids starting programs from it, even with the execute permission set.", program),
+                    vec![step],
+                );
+            }
+        }
+        if found(r"(?i)\bbind\b|server_bind|listen tcp|bind\(\)", error).is_some() {
+            let port = found(r"(?:port |:)(\d{1,5})\b[^\n]{0,60}(?i:permission denied)", error).and_then(|c| c[1].parse::<u32>().ok());
+            if port.map(|p| p < 1024).unwrap_or(true) {
+                return diagnosis(
+                    "low-port-needs-root",
+                    "Only root may open network ports below 1024. Start the program with sudo, or configure it to use a port above 1023 (for example 8080).",
+                    vec!["sudo <your command>".to_string()],
+                );
+            }
+        }
+        for path in &paths {
+            let state = facts.file(path);
+            if state.exists && !state.is_dir && !state.readable && found(&format!(r"(?m)^(?:cat|less|more|head|tail|grep|nano|vi|vim|view|wc|sort|md5sum|sha256sum|file|strings|diff|cp|tar): [‘'`\x22]?{}[’'`\x22]?: Permission denied", regex::escape(path)), error).is_some() {
+                return diagnosis(
+                    "file-not-readable",
+                    &format!("You cannot read {}; only its owner ({}) and some groups can. Read it as root.", path, facts.file_owner(path).unwrap_or_else(|| "another user".to_string())),
+                    vec!["sudo <your command>".to_string()],
+                );
+            }
+        }
+        None
+    }
+
+    fn group_needed(&self, path: &str, facts: &dyn Facts) -> Option<Diagnosis> {
+        let group = facts.file_group(path)?;
+        let mode = facts.mode(path)?;
+        if group == "root" || mode & 0o060 == 0 || facts.my_groups().contains(&group) || facts.file(path).readable {
+            return None;
+        }
+        diagnosis(
+            "group-needed",
+            &format!("{} can be used by members of the group {}, and you are not one of them. Add yourself, then log out and back in (or run newgrp {}) for it to take effect.", path, group, group),
+            vec![format!("sudo usermod -aG {} $USER", group), format!("newgrp {}", group)],
+        )
+    }
+
+    fn apt_on_system(&self, error: &str, facts: &dyn Facts) -> Option<Diagnosis> {
+        if found(r"(?i)unmet dependencies|held broken packages|is to be installed|not going to be installed|not installable", error).is_none() {
+            return None;
+        }
+        if let Some(caps) = found(r"Depends: ([\w.+-]+):i386[^\n]*?but it is not installable", error) {
+            if !facts.foreign_architectures().iter().any(|a| a == "i386") {
+                return diagnosis(
+                    "i386-not-enabled",
+                    &format!("The package needs 32-bit packages such as {}:i386, but this system does not accept 32-bit packages yet.", &caps[1]),
+                    vec!["sudo dpkg --add-architecture i386".to_string(), "sudo apt update".to_string(), "<retry your command>".to_string()],
+                );
+            }
+        }
+        let held = facts.held_packages();
+        let named: Vec<String> = held.iter().filter(|h| found(&format!(r"(?:^|[\s:(]){}(?:[\s:,)]|$)", regex::escape(h)), error).is_some()).cloned().collect();
+        if !named.is_empty() {
+            return diagnosis(
+                "held-package",
+                &format!("{} is held at its installed version (apt-mark hold), so apt will not upgrade it to the version the new package needs. Release the hold.", named.join(", ")),
+                vec![format!("sudo apt-mark unhold {}", named.join(" ")), "<retry your command>".to_string()],
+            );
+        }
+        if found(r"(?i)post-installation script|pre-installation script|returned error exit status", error).is_none() {
+            let unfinished = facts.unfinished_packages();
+            if !unfinished.is_empty() {
+                return diagnosis(
+                    "unfinished-packages",
+                    &format!("These packages were left half-installed: {}. apt refuses new work until they are finished or removed.", unfinished.join(", ")),
+                    vec!["sudo apt --fix-broken install".to_string()],
+                );
+            }
+        }
+        if !held.is_empty() {
+            return hint(
+                "held-package",
+                &format!("These packages are held at their installed version: {}. A hold can block what the new package needs.", held.join(", ")),
+                vec![format!("sudo apt-mark unhold {}", held.join(" "))],
+            );
+        }
+        None
+    }
+
     fn permission_on_system(&self, error: &str, facts: &dyn Facts) -> Option<Diagnosis> {
         if facts.is_root() {
             return None;
@@ -611,7 +1004,19 @@ impl Knowledge {
             }
         }
 
+        if let Some(found) = self.paths_on_system(error, facts) {
+            return Some(found);
+        }
+
+        if let Some(found) = self.access_on_system(error, facts) {
+            return Some(found);
+        }
+
         if let Some(found) = self.permission_on_system(error, facts) {
+            return Some(found);
+        }
+
+        if let Some(found) = self.apt_on_system(error, facts) {
             return Some(found);
         }
 
@@ -625,5 +1030,20 @@ impl Knowledge {
         }
         let _ = regex;
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closest_name;
+
+    #[test]
+    fn finds_close_names() {
+        let names: Vec<String> = ["Documents", "Downloads", "notes.txt", "a"].iter().map(|n| n.to_string()).collect();
+        assert_eq!(closest_name("Documnets", &names).as_deref(), Some("Documents"));
+        assert_eq!(closest_name("documents", &names).as_deref(), Some("Documents"));
+        assert_eq!(closest_name("note.txt", &names).as_deref(), Some("notes.txt"));
+        assert_eq!(closest_name("music", &names), None);
+        assert_eq!(closest_name("b", &names), None);
     }
 }

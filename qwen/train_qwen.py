@@ -9,6 +9,7 @@ import pandas as pd
 import qwen_model
 from qwen_model import PROJECT
 
+import fix_context
 import staging
 import train_bash_model as bash
 import train_fix_model as fix
@@ -33,8 +34,15 @@ def bash_rows(table, chance):
 	return list(zip(prompts, commands))
 
 
+def fix_pairs():
+	if not fix_context.OUTPUT.exists():
+		raise SystemExit("Error: " + str(fix_context.OUTPUT) + " is missing; run qwen/fix_context.py first")
+	table = pd.read_csv(fix_context.OUTPUT)
+	return table[table["split"] == "train"], table[table["split"] == "validation"], table[table["split"] == "test"]
+
+
 def fix_data():
-	training, validation, _ = fix.load_pairs()
+	training, validation, _ = fix_pairs()
 	return training.reset_index(drop=True), validation.reset_index(drop=True)
 
 
@@ -59,7 +67,7 @@ def train(arguments):
 		make_rows = fix_rows
 		if arguments.stages:
 			if "source" not in training.columns:
-				raise SystemExit("Error: fix_pairs.csv has no source column; run fix_data.py again")
+				raise SystemExit("Error: qwen_fix_pairs.csv has no source column; run fix_data.py and qwen/fix_context.py again")
 			spec = staging.FIX_STAGES if arguments.stages == "default" else arguments.stages
 			combined = pd.concat([training, staging.man_pairs("train")], ignore_index=True)
 			plan = staging.stage_tables(combined, staging.parse_stages(spec))
@@ -91,7 +99,7 @@ def score_bash(model, tokenizer, target, arguments):
 
 
 def score_fix(model, tokenizer, target, arguments):
-	_, _, test = fix.load_pairs()
+	_, _, test = fix_pairs()
 	if arguments.limit > 0:
 		test = test.head(arguments.limit)
 	texts = list(test["input"])
@@ -152,9 +160,7 @@ def translate(model, tokenizer, target, request, confident, possible):
 
 
 def suggest_fixes(model, tokenizer, target, error):
-	from fix_facts import model_input
-
-	found = qwen_model.generate(model, tokenizer, target, [model_input(error)], 6, "fix")[0]
+	found = qwen_model.generate(model, tokenizer, target, [fix_context.fix_input(error)], 6, "fix")[0]
 	results = []
 	for candidate, value in found:
 		problems, warnings = fix.check(candidate)

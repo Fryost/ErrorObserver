@@ -373,6 +373,10 @@ impl Knowledge {
             return diagnosis("sudo-not-installed", "sudo is not installed; install it as root.", vec!["su -c 'apt install sudo'".to_string()]);
         }
 
+        if found(r"requested operation requires superuser privilege", error).is_some() {
+            return diagnosis("needs-sudo", "dpkg changes system files, so it must run as root.", vec!["sudo <your command>".to_string()]);
+        }
+
         if found(r"(?i)(could not open lock file|unable to acquire|unable to lock).*(permission denied|are you root)", error).is_some() {
             return diagnosis("apt-needs-sudo", "Package commands need administrator rights.", vec!["sudo <your apt command>".to_string()]);
         }
@@ -922,6 +926,15 @@ impl Knowledge {
             return hint("read-only-filesystem", "The disk was remounted read-only, usually after file system errors. Check it from a live USB.", vec!["sudo fsck -f /dev/<partition>".to_string()]);
         }
 
+        if let Some(caps) = found(r"error processing package ([\w.+-]+) \([^)]*\):\s*(?:installed [\w.+-]+ package |subprocess installed )?(?:post|pre)-(?:installation|removal) script", error) {
+            let package = caps[1].to_string();
+            return hint(
+                "package-script-failed",
+                &format!("The setup script of {} failed; the lines just above this message give the reason. Fix that cause and run sudo dpkg --configure -a, or, if you do not need {}, remove it.", package, package),
+                vec![format!("sudo apt purge {}", package)],
+            );
+        }
+
         if found(r"(?i)errors were encountered while processing|post-installation script returned error", error).is_some() {
             return hint("package-script-failed", "A package's install script failed. The lines just above this one name the real cause.", vec!["sudo dpkg --configure -a".to_string()]);
         }
@@ -1035,6 +1048,8 @@ mod tests {
 
     #[test]
     fn newer_static_rules() {
+        assert_eq!(rule("dpkg: error: requested operation requires superuser privilege"), "needs-sudo");
+        assert_eq!(rule("dpkg: error processing package demo (--configure):\n installed demo package post-installation script subprocess returned error exit status 1"), "package-script-failed");
         assert_eq!(rule("Offending ECDSA key in /home/u/.ssh/known_hosts:3\nHost key for 10.0.0.2 has changed and you have requested strict checking."), "ssh-host-key-changed");
         assert_eq!(rule("-- Could NOT find ZLIB (missing: ZLIB_LIBRARY ZLIB_INCLUDE_DIR)"), "cmake-package-missing");
         assert_eq!(rule("gpg: no default secret key: No secret key"), "gpg-no-key");

@@ -7,13 +7,14 @@ import torch
 
 TRANSLATOR_PAIRS = Path(__file__).parent / "output" / "nl2bash.csv"
 
-ANCHORS = ["<|request|>", "<|commands|>", "<|manual|>", "<|error|>", "<|facts|>", "<|answer|>"]
+ANCHORS = ["<|request|>", "<|commands|>", "<|manual|>", "<|error|>", "<|facts|>", "<|similar|>", "<|answer|>"]
 ANCHOR_WORDS = {
 	"<|request|>": "request",
 	"<|commands|>": "commands",
 	"<|manual|>": "manual",
 	"<|error|>": "error",
 	"<|facts|>": "facts",
+	"<|similar|>": "similar",
 	"<|answer|>": "answer",
 }
 BASH_STAGES = "man:1,tldr:1,nl2bash:2,nl2sh-alfa:2"
@@ -28,6 +29,7 @@ def with_anchors(text):
 	text = text.replace("\nCommands: ", " <|commands|> ")
 	text = re.sub(r"\nManual ([^:\n]+): ", r" <|manual|> \1: ", text)
 	text = text.replace("\nFacts: ", " <|facts|> ")
+	text = text.replace("\nSimilar: ", " <|similar|> ")
 	return text
 
 

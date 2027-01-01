@@ -81,6 +81,17 @@ fn status_numbers(key: &str) -> Vec<u32> {
     Vec::new()
 }
 
+fn name_of(id: u32, table: &str) -> Option<String> {
+    let text = std::fs::read_to_string(table).ok()?;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() > 2 && fields[2].parse::<u32>().ok() == Some(id) {
+            return Some(fields[0].to_string());
+        }
+    }
+    None
+}
+
 fn normal_locale(name: &str) -> String {
     name.to_lowercase().replace("utf-8", "utf8")
 }
@@ -492,6 +503,87 @@ impl Facts for LiveSystem {
             }
         }
         folders.into_iter().map(|f| format!("{}/{}", f, name)).filter(|p| Path::new(p).exists()).collect()
+    }
+
+    fn first_bytes(&self, path: &str, count: usize) -> Vec<u8> {
+        use std::io::Read;
+        let mut buffer = vec![0u8; count];
+        match std::fs::File::open(path).and_then(|mut file| file.read(&mut buffer)) {
+            Ok(read) => {
+                buffer.truncate(read);
+                buffer
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn mount_options(&self, path: &str) -> Vec<String> {
+        let target = std::fs::canonicalize(path).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string());
+        let text = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        let mut best: Option<(usize, Vec<String>)> = None;
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 4 {
+                continue;
+            }
+            let point = fields[1].replace("\\040", " ");
+            let inside = target == point || point == "/" || target.starts_with(&format!("{}/", point.trim_end_matches('/')));
+            if inside && best.as_ref().map(|(length, _)| point.len() >= *length).unwrap_or(true) {
+                best = Some((point.len(), fields[3].split(',').map(|o| o.to_string()).collect()));
+            }
+        }
+        best.map(|(_, options)| options).unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    fn file_owner(&self, path: &str) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::symlink_metadata(path).ok()?.uid();
+        name_of(uid, "/etc/passwd")
+    }
+
+    #[cfg(unix)]
+    fn file_group(&self, path: &str) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let gid = std::fs::metadata(path).ok()?.gid();
+        name_of(gid, "/etc/group")
+    }
+
+    fn my_groups(&self) -> Vec<String> {
+        self.groups.iter().filter_map(|gid| name_of(*gid, "/etc/group")).collect()
+    }
+
+    fn home(&self) -> Option<String> {
+        std::env::var("HOME").ok().filter(|h| h.starts_with('/'))
+    }
+
+    fn held_packages(&self) -> Vec<String> {
+        run("apt-mark", &["showhold"]).map(|text| text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).unwrap_or_default()
+    }
+
+    fn foreign_architectures(&self) -> Vec<String> {
+        run("dpkg", &["--print-foreign-architectures"]).map(|text| text.split_whitespace().map(|a| a.to_string()).collect()).unwrap_or_default()
+    }
+
+    fn unfinished_packages(&self) -> Vec<String> {
+        let text = std::fs::read_to_string("/var/lib/dpkg/status").unwrap_or_default();
+        let mut found = Vec::new();
+        for block in text.split("\n\n") {
+            let mut name = "";
+            let mut status = "";
+            for line in block.lines() {
+                if let Some(value) = line.strip_prefix("Package: ") {
+                    name = value.trim();
+                } else if let Some(value) = line.strip_prefix("Status: ") {
+                    status = value.trim();
+                }
+            }
+            let state = status.rsplit(' ').next().unwrap_or("");
+            if !name.is_empty() && ["unpacked", "half-configured", "half-installed", "triggers-awaited", "triggers-pending"].contains(&state) {
+                found.push(name.to_string());
+            }
+        }
+        found
     }
 
     fn official_sources_file(&self) -> Option<String> {
